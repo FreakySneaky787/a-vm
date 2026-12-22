@@ -1,0 +1,505 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Validation of a parsed suite. Every finding names the field it is about
+//! (`steps[2].run`), so editors and the CLI can point at it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use serde::Serialize;
+
+use crate::model::{
+    EnvValue, Expect, Family, MAX_TIMEOUT_SECS, MIN_SCHEMA_VERSION, OutputExpect, SCHEMA_VERSION,
+    Step, Suite,
+};
+
+/// Limits that keep a suite (and the reports it produces) a sane size.
+pub const MAX_NAME_CHARS: usize = 100;
+pub const MAX_TARGETS: usize = 16;
+pub const MAX_STEPS: usize = 500;
+pub const MAX_ARTIFACTS: usize = 100;
+pub const MAX_PATTERNS: usize = 100;
+/// Program, arguments, directory and environment of one step together, as
+/// `guest.exec` allows.
+pub const MAX_COMMAND_BYTES: usize = 256 << 10;
+pub const MAX_PATH_BYTES: usize = 4096;
+/// Compiled size limit of one `matches` pattern.
+pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// One validation finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpecIssue {
+    /// The field, e.g. `steps[2].expect.stdout.matches[0]`; empty for the
+    /// whole document.
+    pub path: String,
+    pub message: String,
+}
+
+impl SpecIssue {
+    pub fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+        SpecIssue {
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SpecIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.path, self.message)
+        }
+    }
+}
+
+struct Issues(Vec<SpecIssue>);
+
+impl Issues {
+    fn add(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.0.push(SpecIssue::new(path, message));
+    }
+}
+
+/// Environment variable names as `guest.exec` accepts them
+/// (`avm_guest::ssh::is_env_name`).
+pub fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 128
+}
+
+/// Checks everything that does not need the host or `avmd`: the schema
+/// version, required fields, step shape, limits, timeouts, environment
+/// names, guest paths and regular expressions.
+pub fn check(suite: &Suite) -> Vec<SpecIssue> {
+    let mut out = Issues(Vec::new());
+    if !(MIN_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&suite.schema) {
+        out.add(
+            "schema",
+            format!(
+                "schema version {} is not supported; this A-VM reads versions \
+                 {MIN_SCHEMA_VERSION} to {SCHEMA_VERSION}",
+                suite.schema
+            ),
+        );
+    }
+    check_label(&mut out, "name", &suite.name);
+    if let Some(p) = &suite.project {
+        if p.path.trim().is_empty() {
+            out.add("project.path", "is empty");
+        } else if p.path.contains('\0') {
+            out.add("project.path", "contains NUL");
+        }
+        if let Some(dest) = &p.dest {
+            check_guest_path(&mut out, "project.dest", dest);
+        }
+        for (i, g) in p.exclude.iter().enumerate() {
+            if g.is_empty() || g.contains('\0') {
+                out.add(format!("project.exclude[{i}]"), "is empty or contains NUL");
+            }
+        }
+    }
+
+    if suite.targets.is_empty() {
+        out.add("targets", "a suite needs at least one target");
+    } else if suite.targets.len() > MAX_TARGETS {
+        out.add("targets", format!("at most {MAX_TARGETS} targets"));
+    }
+    let mut names = HashSet::new();
+    for (i, t) in suite.targets.iter().enumerate() {
+        if t.template.trim().is_empty() {
+            out.add(format!("targets[{i}].template"), "is empty");
+        }
+        if let Some(n) = &t.name {
+            check_label(&mut out, &format!("targets[{i}].name"), n);
+        }
+        if !names.insert(t.name().to_owned()) {
+            out.add(
+                format!("targets[{i}]"),
+                format!(
+                    "target name {:?} is used twice; give one of them a `name`",
+                    t.name()
+                ),
+            );
+        }
+    }
+
+    check_env(&mut out, "env", &suite.env);
+    if suite.steps.is_empty() {
+        out.add("steps", "a suite needs at least one step");
+    }
+    if suite.setup.len() + suite.steps.len() > MAX_STEPS {
+        out.add(
+            "steps",
+            format!("at most {MAX_STEPS} steps and setup steps"),
+        );
+    }
+    let mut step_names = HashSet::new();
+    for (list, steps) in [("setup", &suite.setup), ("steps", &suite.steps)] {
+        for (i, step) in steps.iter().enumerate() {
+            let path = format!("{list}[{i}]");
+            check_step(&mut out, &path, step, suite.schema);
+            if let Some(n) = &step.name
+                && !step_names.insert(n.clone())
+            {
+                out.add(
+                    format!("{path}.name"),
+                    format!("step name {n:?} is used twice"),
+                );
+            }
+        }
+    }
+
+    if suite.artifacts.len() > MAX_ARTIFACTS {
+        out.add("artifacts", format!("at most {MAX_ARTIFACTS} artifacts"));
+    }
+    for (i, a) in suite.artifacts.iter().enumerate() {
+        check_guest_path(&mut out, &format!("artifacts[{i}].path"), &a.path);
+    }
+    if let Some(t) = suite.timeout_secs {
+        check_timeout(&mut out, "timeout_secs", t);
+    }
+    out.0
+}
+
+fn check_label(out: &mut Issues, path: &str, value: &str) {
+    if value.trim().is_empty() {
+        out.add(path, "is empty");
+    } else if value.chars().count() > MAX_NAME_CHARS {
+        out.add(path, format!("is longer than {MAX_NAME_CHARS} characters"));
+    } else if value.chars().any(char::is_control) {
+        out.add(path, "contains control characters");
+    }
+}
+
+fn check_timeout(out: &mut Issues, path: &str, secs: u32) {
+    if !(1..=MAX_TIMEOUT_SECS).contains(&secs) {
+        out.add(
+            path,
+            format!("must be between 1 and {MAX_TIMEOUT_SECS} seconds"),
+        );
+    }
+}
+
+fn check_guest_path(out: &mut Issues, path: &str, value: &str) {
+    if value.is_empty() {
+        out.add(path, "is empty");
+    } else if value.contains('\0') {
+        out.add(path, "contains NUL");
+    } else if value.len() > MAX_PATH_BYTES {
+        out.add(path, format!("is longer than {MAX_PATH_BYTES} bytes"));
+    }
+}
+
+fn check_env(out: &mut Issues, path: &str, env: &BTreeMap<String, EnvValue>) {
+    for (name, value) in env {
+        if !is_env_name(name) {
+            out.add(
+                format!("{path}.{name}"),
+                "is not a valid environment variable name (letters, digits and `_`, not starting with a digit)",
+            );
+        }
+        if value.value.contains('\0') {
+            out.add(format!("{path}.{name}"), "contains NUL");
+        }
+    }
+}
+
+/// The most keys one step presses.
+pub const MAX_KEYS: usize = 64;
+
+/// Checks a `serial`, `serial_matches`, `screenshot` or `keys` step; these
+/// take none of the command fields.
+fn check_guest_free_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
+    let fields = [
+        ("serial", step.serial.is_some()),
+        ("serial_matches", step.serial_matches.is_some()),
+        ("screenshot", step.screenshot.is_some()),
+        ("keys", step.keys.is_some()),
+    ];
+    if schema < 2 {
+        for (field, set) in fields {
+            if set {
+                out.add(
+                    format!("{path}.{field}"),
+                    "needs schema: 2 (set `schema: 2` at the top of the suite)",
+                );
+            }
+        }
+    }
+    for (field, set) in [
+        ("shell", step.shell.is_some()),
+        ("cwd", step.cwd.is_some()),
+        ("env", !step.env.is_empty()),
+        ("expect", step.expect.is_some()),
+    ] {
+        if set {
+            out.add(
+                format!("{path}.{field}"),
+                "only `run` and `script` steps take it; serial, screenshot and keys steps \
+                 pass or fail by themselves",
+            );
+        }
+    }
+    if step.when_still && step.keys.is_none() {
+        out.add(format!("{path}.when_still"), "goes with `keys` only");
+    }
+    if let Some(text) = &step.serial
+        && text.is_empty()
+    {
+        out.add(format!("{path}.serial"), "is empty");
+    }
+    if let Some(pattern) = &step.serial_matches
+        && let Err(e) = compile_pattern(pattern)
+    {
+        out.add(format!("{path}.serial_matches"), e);
+    }
+    if let Some(name) = &step.screenshot
+        && (!(1..=64).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    {
+        out.add(
+            format!("{path}.screenshot"),
+            "a name of 1-64 characters of A-Z, a-z, 0-9, '-' and '_'",
+        );
+    }
+    if let Some(keys) = &step.keys {
+        if keys.is_empty() {
+            out.add(format!("{path}.keys"), "is empty; name at least one key");
+        } else if keys.len() > MAX_KEYS {
+            out.add(format!("{path}.keys"), format!("at most {MAX_KEYS} keys"));
+        }
+        for (i, key) in keys.iter().enumerate() {
+            if !(1..=40).contains(&key.len())
+                || !key.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+            {
+                out.add(
+                    format!("{path}.keys[{i}]"),
+                    format!(
+                        "{key:?} is not a key name; use QEMU's names such as ret, esc, tab, \
+                         f2 or a, or a chord such as ctrl-alt-f2"
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(t) = step.timeout_secs {
+        check_timeout(out, &format!("{path}.timeout_secs"), t);
+    }
+}
+
+fn check_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
+    if let Some(n) = &step.name {
+        check_label(out, &format!("{path}.name"), n);
+    }
+    let guest_free = [
+        step.serial.is_some(),
+        step.serial_matches.is_some(),
+        step.screenshot.is_some(),
+        step.keys.is_some(),
+    ]
+    .into_iter()
+    .filter(|b| *b)
+    .count();
+    let commands = usize::from(step.run.is_some()) + usize::from(step.script.is_some());
+    if guest_free > 0 {
+        if guest_free + commands > 1 {
+            out.add(
+                path,
+                "has more than one of `run`, `script`, `serial`, `serial_matches`, \
+                 `screenshot` and `keys`; use one",
+            );
+        }
+        check_guest_free_step(out, path, step, schema);
+        return;
+    }
+    if step.when_still {
+        out.add(format!("{path}.when_still"), "goes with `keys` only");
+    }
+    let mut bytes = 0usize;
+    match (&step.run, &step.script) {
+        (Some(_), Some(_)) => out.add(path, "has both `run` and `script`; use one"),
+        (None, None) => out.add(
+            path,
+            "needs `run` (program and arguments) or `script`; schema 2 also has `serial`, \
+             `serial_matches`, `screenshot` and `keys`",
+        ),
+        (Some(words), None) => {
+            if step.shell.is_some() {
+                out.add(
+                    format!("{path}.shell"),
+                    "only a `script` takes a shell; `run` starts the program directly",
+                );
+            }
+            match words.first() {
+                None => out.add(format!("{path}.run"), "is empty; give the program first"),
+                Some(p) if p.is_empty() => out.add(format!("{path}.run[0]"), "program is empty"),
+                Some(_) => {}
+            }
+            for (i, w) in words.iter().enumerate() {
+                if w.contains('\0') {
+                    out.add(format!("{path}.run[{i}]"), "contains NUL");
+                }
+                bytes += w.len() + 1;
+            }
+        }
+        (None, Some(script)) => {
+            if script.trim().is_empty() {
+                out.add(format!("{path}.script"), "is empty");
+            }
+            if script.contains('\0') {
+                out.add(format!("{path}.script"), "contains NUL");
+            }
+            bytes += script.len() + 1;
+            if let (Some(shell), Some(when)) = (step.shell, step.when)
+                && let Some(only) = shell.only_family()
+                && only != when
+            {
+                out.add(
+                    format!("{path}.shell"),
+                    format!(
+                        "{} runs only in {} guests, but the step is limited to {when}",
+                        shell.as_str(),
+                        only
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(cwd) = &step.cwd {
+        check_guest_path(out, &format!("{path}.cwd"), cwd);
+        bytes += cwd.len() + 1;
+    }
+    check_env(out, &format!("{path}.env"), &step.env);
+    bytes += step
+        .env
+        .iter()
+        .map(|(k, v)| k.len() + v.value.len() + 2)
+        .sum::<usize>();
+    if bytes > MAX_COMMAND_BYTES {
+        out.add(
+            path,
+            format!("the command is {bytes} bytes long; at most {MAX_COMMAND_BYTES} are allowed"),
+        );
+    }
+    if let Some(t) = step.timeout_secs {
+        check_timeout(out, &format!("{path}.timeout_secs"), t);
+    }
+    if let Some(e) = &step.expect {
+        check_expect(out, &format!("{path}.expect"), e);
+    }
+}
+
+fn check_expect(out: &mut Issues, path: &str, e: &Expect) {
+    if let Some(crate::model::ExitCodes::Any(codes)) = &e.exit_code
+        && codes.is_empty()
+    {
+        out.add(format!("{path}.exit_code"), "the list is empty");
+    }
+    for (stream, o) in [("stdout", &e.stdout), ("stderr", &e.stderr)] {
+        if let Some(o) = o {
+            check_output(out, &format!("{path}.{stream}"), o);
+        }
+    }
+    for (i, f) in e.files.iter().enumerate() {
+        check_guest_path(out, &format!("{path}.files[{i}]"), f);
+    }
+}
+
+fn check_output(out: &mut Issues, path: &str, o: &OutputExpect) {
+    if o.contains.len() + o.not_contains.len() + o.matches.len() > MAX_PATTERNS {
+        out.add(path, format!("at most {MAX_PATTERNS} checks per stream"));
+    }
+    for (kind, list) in [("contains", &o.contains), ("not_contains", &o.not_contains)] {
+        for (i, s) in list.iter().enumerate() {
+            if s.is_empty() {
+                out.add(format!("{path}.{kind}[{i}]"), "is empty");
+            }
+        }
+    }
+    for (i, pattern) in o.matches.iter().enumerate() {
+        if let Err(e) = compile_pattern(pattern) {
+            out.add(format!("{path}.matches[{i}]"), e);
+        }
+    }
+}
+
+/// Compiles a `matches` pattern as the engine will. Patterns match bytes
+/// as UTF-8 text with Unicode enabled.
+pub fn compile_pattern(pattern: &str) -> Result<regex::bytes::Regex, String> {
+    regex::bytes::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => {
+                "the regular expression is too large once compiled".to_owned()
+            }
+            // The syntax error spans several lines with a caret; keep it.
+            other => format!("not a valid regular expression: {other}"),
+        })
+}
+
+/// Checks the suite against its targets' guest families. `resolve` maps a
+/// target's `template` to its family, or explains why the template cannot
+/// be used (missing, not ready, unsupported guest OS).
+pub fn check_targets<F>(suite: &Suite, mut resolve: F) -> Vec<SpecIssue>
+where
+    F: FnMut(&str) -> Result<Family, String>,
+{
+    let mut out = Issues(Vec::new());
+    for (ti, target) in suite.targets.iter().enumerate() {
+        let family = match resolve(&target.template) {
+            Ok(f) => f,
+            Err(why) => {
+                out.add(format!("targets[{ti}].template"), why);
+                continue;
+            }
+        };
+        let mut runs_any = false;
+        for (list, steps) in [("setup", &suite.setup), ("steps", &suite.steps)] {
+            for (i, step) in steps.iter().enumerate() {
+                if !step.applies_to(family) {
+                    continue;
+                }
+                if list == "steps" {
+                    runs_any = true;
+                }
+                if step.script.is_some()
+                    && let Some(shell) = step.shell
+                    && let Some(only) = shell.only_family()
+                    && only != family
+                {
+                    out.add(
+                        format!("{list}[{i}].shell"),
+                        format!(
+                            "target {:?} is a {family} guest, where {} does not run; add `when: {}` to the step",
+                            target.name(),
+                            shell.as_str(),
+                            only
+                        ),
+                    );
+                }
+            }
+        }
+        if !runs_any {
+            out.add(
+                format!("targets[{ti}]"),
+                format!(
+                    "no step runs on target {:?} ({family} guest)",
+                    target.name()
+                ),
+            );
+        }
+    }
+    out.0
+}

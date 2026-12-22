@@ -1,0 +1,14 @@
+{
+  "name": "Win32-OpenSSH",
+  "description": "Microsoft's OpenSSH for Windows (x64 MSI), installed offline into Windows guests while a template is built, so the build needs no Windows Update access. Not bundled with A-VM.",
+  "version": "10.4.0.0",
+  "release": "10.4.0.0p1-Preview",
+  "file": "OpenSSH-Win64-v10.4.0.0.msi",
+  "url": "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi",
+  "publisher": "GitHub release of PowerShell/Win32-OpenSSH (Microsoft); GitHub publishes the SHA-256 of the asset. Microsoft labels these releases preview, not production ready.",
+  "sha256": "788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9",
+  "sha512": "f19ac2d068ecc700574e8d79e6f28ac3ce11c908eb3b9268a208d5088265a9da7578cad4f66731af89d34f6d47636558ec911c0e024e30ae7c8c93b6ab5b03ad",
+  "signature": "Authenticode, CN=Microsoft Corporation (valid on 2026-12-16)",
+  "license": "OpenSSH licence (BSD-style, see LICENCE in PowerShell/openssh-portable) with LibreSSL, zlib, libfido2 and libcbor under their own permissive licenses. Not covered by A-VM's Apache-2.0 license.",
+  "checked": "2026-12-16"
+}

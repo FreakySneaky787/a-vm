@@ -1,0 +1,5 @@
+A-VM means Advanced Virtual Machine. It manages normal virtual machines
+and automates software tests inside Windows and Linux guests.
+	This file is the input of the wordcount example: it travels into a guest,
+a program built there counts it, and the result travels back.
+Supercalifragilisticexpialidocious words are rare in test data.

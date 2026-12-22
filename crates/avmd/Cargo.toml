@@ -1,0 +1,28 @@
+[package]
+name = "avmd"
+description = "A-VM local controller process (ADR-0001, ADR-0011)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-console = { path = "../avm-console" }
+avm-controller = { path = "../avm-controller" }
+avm-domain = { path = "../avm-domain" }
+avm-guest = { path = "../avm-guest" }
+avm-ipc = { path = "../avm-ipc" }
+avm-qemu = { path = "../avm-qemu" }
+avm-storage = { path = "../avm-storage" }
+avm-vm = { path = "../avm-vm" }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# The MCP server in-process against the real avmd (Phase 4).
+avm-mcp = { path = "../avm-mcp" }

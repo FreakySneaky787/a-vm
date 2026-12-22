@@ -1,0 +1,25 @@
+[package]
+name = "avm-domain"
+description = "A-VM domain types: host information, accelerators, VM configuration and policies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# VM configurations are stored as JSON (Phase 1). Already used by avm-qemu.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Host memory and free disk space for the scheduler (ADR-0025,
+# `host_resources.rs`). windows-sys is already used by avm-ipc and avm-qemu;
+# libc is already in the tree through getrandom. User decision 2026-12-14.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

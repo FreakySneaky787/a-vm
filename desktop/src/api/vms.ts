@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// The VM manager's avmd methods (PHASE5_PLAN.md D13), with the parameter
+// names of crates/avmd/src/methods.rs. User actions: avmd may be started.
+import { call } from "./avmd";
+import type { DiskView, MediaView, PasswordSet, VmChanges, VmDeleted, VmDetail, VmLogs } from "./types";
+
+export const vms = {
+  show: (vm: string) => call<VmDetail>("vm.show", { vm }),
+  edit: (vm: string, changes: VmChanges) => call<VmDetail>("vm.edit", { vm, changes }),
+  remove: (vm: string, keepDisks: boolean) => call<VmDeleted>("vm.delete", { vm, keep_disks: keepDisks }),
+  start: (vm: string) => call<VmDetail>("vm.start", { vm }),
+  pause: (vm: string) => call<VmDetail>("vm.pause", { vm }),
+  resume: (vm: string) => call<VmDetail>("vm.resume", { vm }),
+  /** The ACPI power button; avmd's default timeout, no forced stop. */
+  shutdown: (vm: string) => call<VmDetail>("vm.shutdown", { vm }),
+  forceStop: (vm: string) => call<VmDetail>("vm.force_stop", { vm }),
+  logs: (vm: string, log?: string, lines?: number) => call<VmLogs>("vm.logs", { vm, log, lines }),
+  /** The guest account's password, for console logins; with `waitSecs`,
+   * avmd first waits that long for a just-started guest. */
+  setPassword: (vm: string, password: string, waitSecs?: number) =>
+    call<PasswordSet>("guest.set_password", { vm, password, ...(waitSecs ? { wait_secs: waitSecs } : {}) }),
+};
+
+export const disks = {
+  list: () => call<DiskView[]>("disk.list"),
+  /** A new disk, attached to `vm` as its system disk. */
+  create: (vm: string, sizeBytes: number) => call<DiskView>("disk.create", { size_bytes: sizeBytes, vm }),
+  attach: (disk: string, vm: string) => call<VmDetail>("disk.attach", { disk, vm }),
+  detach: (disk: string) => call<VmDetail>("disk.detach", { disk }),
+  resize: (disk: string, sizeBytes: number) => call<DiskView>("disk.resize", { disk, size_bytes: sizeBytes }),
+};
+
+export const media = {
+  list: () => call<MediaView[]>("media.list"),
+  attach: (vm: string, media: string, boot: boolean) => call<VmDetail>("vm.attach_media", { vm, media, boot }),
+  detach: (vm: string, media: string) => call<VmDetail>("vm.detach_media", { vm, media }),
+};

@@ -1,0 +1,24 @@
+[package]
+name = "avm-mcp"
+description = "A-VM's MCP server for coding agents, over stdio (ADR-0026)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "avm-mcp"
+path = "src/main.rs"
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+avm-ipc = { path = "../avm-ipc" }
+clap = { version = "4.6", features = ["derive"] }
+serde_json = "1"
+# Codex's config.toml, edited without losing comments (user decision
+# 2026-12-16, ADR-0028).
+toml_edit = "0.25"
+
+[lints]
+workspace = true

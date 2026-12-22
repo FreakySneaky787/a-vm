@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.overview-error { color: var(--color-failure-text); font-family: var(--font-mono); white-space: pre-wrap; }
+.doctor td:first-child { font-weight: 600; white-space: nowrap; }
+.doctor td:nth-child(3) { overflow-wrap: anywhere; }
+.doctor .hint { color: var(--color-muted); }

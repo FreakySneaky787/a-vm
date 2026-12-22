@@ -1,0 +1,38 @@
+[package]
+name = "avm-desktop"
+description = "A-VM desktop application: a Tauri 2 client of avmd (Phase 5, ADR-0031)."
+version.workspace = true
+edition.workspace = true
+# Tauri 2.13 needs Rust 1.92; the rest of the workspace stays at 1.89.
+rust-version = "1.94"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "avm-desktop"
+path = "src/main.rs"
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+avm-ipc = { path = "../avm-ipc" }
+# Agent setup (slice 8): the same file edits as `avm mcp install`.
+avm-mcp = { path = "../avm-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `custom-protocol` embeds the frontend; without it Tauri expects a dev server
+# (the Tauri CLI sets it on `tauri build`; A-VM builds with cargo, ADR-0031).
+tauri = { version = "2.13", features = ["custom-protocol"] }
+tauri-plugin-dialog = "=2.9.0"
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dev-dependencies]
+# The bridge tests run `avmd` in the test process, as avm-cli's do.
+avmd = { path = "../avmd" }
+avm-qemu = { path = "../avm-qemu" }
+avm-guest = { path = "../avm-guest" }
+avm-storage = { path = "../avm-storage" }
+
+[lints]
+workspace = true

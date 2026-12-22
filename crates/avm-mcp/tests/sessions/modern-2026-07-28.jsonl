@@ -1,0 +1,18 @@
+# A stateless MCP 2026-07-28 session: every request carries its version and
+# capabilities in _meta, and there is no initialize.
+> {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"some-agent","version":"0.9"}}}}
+< {"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":false}},"ttlMs":3600000,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"a-vm"}}}}
+> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+< {"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","ttlMs":3600000,"cacheScope":"private","tools":[{"name":"host_doctor"},{"name":"host_settings"},{"name":"audit_list"},{"name":"host_storage"},{"name":"template_list"},{"name":"template_show"},{"name":"template_create"},{"name":"template_delete"},{"name":"vm_list"},{"name":"vm_show"},{"name":"vm_logs"},{"name":"vm_create"},{"name":"vm_start"},{"name":"vm_stop"},{"name":"vm_wait_ready"},{"name":"vm_set_password"},{"name":"vm_delete"},{"name":"guest_exec"},{"name":"guest_upload"},{"name":"guest_download"},{"name":"test_validate"},{"name":"project_detect"},{"name":"test_starter"},{"name":"test_schema"},{"name":"test_run"},{"name":"test_wait"},{"name":"test_show"},{"name":"test_runs"},{"name":"test_cancel"},{"name":"test_delete_run"}]}}
+> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"host_doctor","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"progressToken":"p1"}}}
+< {"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","isError":false,"structuredContent":{"ok":true}}}
+> {"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}
+< {"jsonrpc":"2.0","id":4,"error":{"code":-32022,"data":{"supported":["2026-07-28"],"requested":"2027-01-01"}}}
+> {"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}
+< {"jsonrpc":"2.0","id":5,"error":{"code":-32602}}
+> {"jsonrpc":"2.0","id":6,"method":"tools/list"}
+< {"jsonrpc":"2.0","id":6,"error":{"code":-32602,"data":{"supported":["2026-07-28","2025-11-25","2025-06-18"]}}}
+> {"jsonrpc":"2.0","id":7,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+< {"jsonrpc":"2.0","id":7,"error":{"code":-32601}}
+> {"jsonrpc":"2.0","id":8,"method":"tools/list","params":{"cursor":"x","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+< {"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"invalid cursor"}}

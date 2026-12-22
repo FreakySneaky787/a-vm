@@ -1,0 +1,37 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.shell { display: grid; grid-template-columns: 180px 1fr; height: 100%; }
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  border-right: 1px solid var(--color-border);
+  padding: var(--space-4) var(--space-3);
+}
+.app-name { font-weight: 600; padding: 0 var(--space-3) var(--space-4); }
+.sidebar ul { list-style: none; margin: 0; padding: 0; flex: 1; }
+.nav-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  height: var(--row);
+  padding: 0 var(--space-3);
+  user-select: none;
+}
+.nav-item:hover { background: var(--color-raised); }
+.nav-item[aria-current="page"] { background: var(--color-raised); font-weight: 600; }
+.sidebar-foot { padding: var(--space-3); font-size: var(--text-sm); }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: auto; }
+.view { padding: var(--space-5) var(--space-6); display: flex; flex-direction: column; gap: var(--space-6); }
+.view[hidden] { display: none; }
+/* Views with panes of their own (the VMs) fill the window and scroll
+   inside their panes, so a long details pane never takes the list along. */
+.view:has(> .fills-view) { flex: 1 1 0; min-height: 0; }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

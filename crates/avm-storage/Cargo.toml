@@ -1,0 +1,20 @@
+[package]
+name = "avm-storage"
+description = "A-VM persistence: SQLite metadata, migrations and the data directory layout."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+# SQLite metadata store (D-022). `bundled` builds the same SQLite on Windows
+# and Linux; no system library is needed. ADR-0012.
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

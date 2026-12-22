@@ -1,0 +1,23 @@
+[package]
+name = "avm-qemu"
+description = "A-VM QEMU backend adapter: runtime, accelerators, images and process launch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+# AF_UNIX sockets on Windows (Rust std has no Windows UnixStream). ADR-0008.
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+# Job Objects for child-process cleanup (ADR-0009). Same version socket2 uses.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window: core defaults, the bridge commands, the console window, suite files, agent setup and the open and save dialogs only (PHASE5_PLAN.md D3, D4, D5, D8). Console windows load remote pages and get no capability.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-avmd-call",
+    "allow-avmd-link",
+    "allow-avmd-stream",
+    "allow-avmd-cancel-stream",
+    "allow-open-console-window",
+    "allow-open-run-folder",
+    "allow-read-suite-file",
+    "allow-write-suite-file",
+    "allow-agent-setups",
+    "allow-plan-agent-setup",
+    "allow-apply-agent-setup",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
+}

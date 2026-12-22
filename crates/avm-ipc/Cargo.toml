@@ -1,0 +1,25 @@
+[package]
+name = "avm-ipc"
+description = "A-VM controller IPC: JSON-RPC 2.0 protocol, transport, handshake and client (ADR-0011)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 256-bit instance token from the OS CSPRNG (ADR-0012 amendment, ADR-0014).
+getrandom = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# AF_UNIX sockets on Windows; Rust std has no Windows type for them (ADR-0008).
+socket2 = "0.6"
+# Clearing the inherit flag of the client's standard handles while it starts
+# avmd (ADR-0022). Already in the graph through socket2 and avm-qemu.
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
+[lints]
+workspace = true

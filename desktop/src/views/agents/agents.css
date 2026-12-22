@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.agents h3 { margin: var(--space-2) 0 0; font-size: var(--text-md); }
+.agents .dir-row { display: flex; align-items: center; gap: var(--space-3); }
+.agents fieldset.scope { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.agents fieldset.scope legend { padding: 0; margin-bottom: var(--space-1); color: var(--color-muted); }
+.agents label.check { display: flex; align-items: center; gap: var(--space-2); }
+.agents .toolbar.project input { font: inherit; height: var(--row); flex: 1; min-width: 240px; max-width: 640px; }
+.dialog.wide { width: min(760px, calc(100vw - 32px)); }
+pre.diff { max-height: 360px; white-space: pre; }
+pre.diff .diff-add { color: var(--color-success-text); }
+pre.diff .diff-del { color: var(--color-failure-text); }
+pre.diff .diff-head { color: var(--color-muted); }

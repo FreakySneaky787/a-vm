@@ -1,0 +1,16 @@
+{
+  "name": "qemu-guest-agent",
+  "description": "The QEMU Guest Agent package of Debian 13 (trixie) for amd64, installed offline into Linux guests while a template is built, so the build needs no package mirror. Its dependencies are already in Debian 13's cloud images. Not bundled with A-VM.",
+  "version": "1:10.0.13+ds-0+deb13u1",
+  "distribution": "Debian 13 (trixie), main, amd64",
+  "file": "qemu-guest-agent_10.0.13+ds-0+deb13u1_amd64.deb",
+  "url": "https://snapshot.debian.org/file/fae9bf7300dda2f58f7b7e59941f20bfb25d324f",
+  "mirror": "https://deb.debian.org/debian/pool/main/q/qemu/qemu-guest-agent_10.0.13+ds-0+deb13u1_amd64.deb (until a later point release replaces it)",
+  "publisher": "Debian archive. The SHA-256 is the one in trixie's main/binary-amd64 Packages index; snapshot.debian.org serves the file by its SHA-1 forever, and both sources gave identical bytes.",
+  "sha1": "fae9bf7300dda2f58f7b7e59941f20bfb25d324f",
+  "sha256": "7d7d6be6a52d6ea21eabdb78f686e4bb886f933171d33f5f3cf3cf2390343abd",
+  "sha512": "da1aeda2f9705ca1b5e614b6fc63ff33899b3c64910b0b868c4f64bba2161ed19686e74928d93775bcc9498cecb12be4b3e8006ab1f6ca2c5d655017f187b492",
+  "depends": "libc6 (>= 2.38), libglib2.0-0t64 (>= 2.78.0), libnuma1 (>= 2.0.11), libudev1 (>= 183), liburing2 (>= 2.3); Pre-Depends: init-system-helpers (>= 1.54~)",
+  "license": "GPL-2.0 (part of QEMU; see /usr/share/doc/qemu-guest-agent/copyright in the package). Not covered by A-VM's Apache-2.0 license.",
+  "checked": "2026-12-16"
+}

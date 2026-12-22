@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in A-VM does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Not for vulnerabilities: see SECURITY.md. Please remove passwords, tokens and personal paths from what you paste."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: A-VM version
+      placeholder: 0.1.0-alpha.1
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Host
+      options: [Windows 11, Windows 10, Fedora, Another Linux distribution]
+    validations:
+      required: true
+  - type: input
+    id: guest
+    attributes:
+      label: Guest system
+      placeholder: Debian 13 from a template
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `avm doctor`
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "`avm vm logs <vm>`, or the messages the application showed."
+      render: text

@@ -1,0 +1,11 @@
+{
+  "name": "noVNC",
+  "description": "noVNC HTML5 VNC client library (core and vendored pako), used by the A-VM console. Not bundled with A-VM.",
+  "version": "1.7.0",
+  "url": "https://registry.npmjs.org/@novnc/novnc/-/novnc-1.7.0.tgz",
+  "publisher": "npm package @novnc/novnc, published by the noVNC GitHub Actions workflow (npm trusted publisher with SLSA provenance)",
+  "integrity": "sha512-ucEJOx4T2avIRCleodk7YobZj5O2Ga2AeLfQ69A/yjG9HHba2+PDgwSkN3FttrmG+70ZGx21sElNFouK13RzyA==",
+  "sha512": "b9c1093b1e13d9abc844295ea1d93b6286d98f93b619ad8078b7d0ebd03fca31bd1c76dadbe3c38304a437716db6b986fbbd191b1db5b0494d168b8ad77473c8",
+  "license": "MPL-2.0 (noVNC core), MIT (vendor/pako); see LICENSE.txt in the package. Not covered by A-VM's Apache-2.0 license.",
+  "checked": "2026-12-12"
+}

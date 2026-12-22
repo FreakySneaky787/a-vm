@@ -1,0 +1,19 @@
+[package]
+name = "avm-console"
+description = "A-VM console bridge: QEMU VNC on a local socket, relayed to a browser viewer over a loopback WebSocket that needs a single-use token."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-ipc = { path = "../avm-ipc" }
+avm-qemu = { path = "../avm-qemu" }
+# WebSocket handshake (RFC 6455 Sec-WebSocket-Accept); not a security
+# function. User decision 2026-12-12 (ADR-0013).
+sha1 = "0.11"
+sha2 = "0.11"
+
+[lints]
+workspace = true

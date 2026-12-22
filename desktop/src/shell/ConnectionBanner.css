@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-3) var(--space-6);
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-failure);
+}
+.banner-message { color: var(--color-muted); overflow-wrap: anywhere; }

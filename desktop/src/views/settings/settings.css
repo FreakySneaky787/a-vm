@@ -1,0 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Settings view: only what vms.css and global.css do not cover. */
+.settings .setting-value { width: 9rem; }
+.settings td p { margin: 0.125rem 0 0; }
+.settings td .toolbar { margin: 0; flex-wrap: nowrap; }

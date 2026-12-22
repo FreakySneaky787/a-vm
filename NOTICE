@@ -1,0 +1,9 @@
+A-VM (Advanced Virtual Machine)
+Copyright 2026 FreakySneaky787
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+A-VM release archives contain third-party software under its own licenses.
+They are listed, with their notices, in THIRD_PARTY_NOTICES.md. QEMU is not
+part of A-VM: it is GPL-2.0 with component licenses of its own, and A-VM does
+not bundle it.

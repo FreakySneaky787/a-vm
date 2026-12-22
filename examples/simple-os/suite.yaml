@@ -1,0 +1,48 @@
+# The live ISO of Simple OS (https://github.com/FreakySneaky787/Simple-OS),
+# tested as it is built. Any systemd based live ISO with a desktop can be
+# tested this way; the last checks name Simple OS's own programs.
+#
+# The GitHub Action puts the job's ISO in the place of the template "iso"
+# (.github/workflows/simple-os.yml, docs/GITHUB_ACTIONS.md). By hand:
+#   echo live | avm template create --name simple-os --iso Simple-OS.iso --os linux --login simple
+#   avm test run examples/simple-os/suite.yaml --use-template iso=simple-os
+schema: 2
+name: simple-os
+targets:
+  - template: iso
+    name: simple-os
+steps:
+  # The same three checks as Simple OS's own tools/qemu-test.sh, which reads
+  # them from a service of the ISO. That service runs only in QEMU/KVM; under
+  # WHPX the guest sees another hypervisor, so the suite asks by itself.
+  - name: desktop is up
+    script: |
+      for i in $(seq 100); do
+        missing=
+        for p in openbox tint2 pcmanfm; do
+          pgrep -x -u simple "$p" >/dev/null || missing="$missing $p"
+        done
+        [ -n "$missing" ] || exit 0
+        sleep 3
+      done
+      echo "not running:$missing"
+      exit 1
+    timeout_secs: 330
+    continue_on_failure: true
+  - name: no failed services
+    # Services that fail a little after the sign-in count, too.
+    script: |
+      sleep 20
+      state=$(systemctl is-system-running --wait)
+      echo "state: $state"
+      systemctl list-units --state=failed --plain --no-legend
+      test "$state" = running
+    timeout_secs: 180
+    continue_on_failure: true
+  - name: live session
+    script: |
+      . /etc/os-release
+      echo "$PRETTY_NAME, kernel $(uname -r)"
+      grep -q boot=live /proc/cmdline
+    continue_on_failure: true
+  - screenshot: desktop

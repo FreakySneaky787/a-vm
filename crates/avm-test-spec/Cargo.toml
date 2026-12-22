@@ -1,0 +1,28 @@
+[package]
+name = "avm-test-spec"
+description = "A-VM test specification: the versioned YAML model, its validator, canonical form and JSON Schema."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# YAML suites (ADR-0023). Deserialize for loading, serialize for the editor
+# round trip; comment capture is not needed.
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize", "serialize"] }
+# `matches` assertions (ADR-0023); linear-time matching.
+regex = "1.13"
+# Spec hash; already used by avm-qemu and avm-storage.
+sha2 = "0.11"
+
+[dev-dependencies]
+# Checks the hand-written JSON Schema against the suite fixtures (D8, Phase
+# 3 slice 8; user decision 2026-12-14). Test-only; without default features
+# it has no HTTP or TLS. MIT.
+jsonschema = { version = "0.66", default-features = false }
+
+[lints]
+workspace = true

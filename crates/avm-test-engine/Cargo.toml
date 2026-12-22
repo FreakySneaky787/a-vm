@@ -1,0 +1,18 @@
+[package]
+name = "avm-test-engine"
+description = "A-VM test engine: run plans, the target state machine and result rules (ADR-0024). No I/O of its own; VMs and guests come through a driver."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+avm-test-spec = { path = "../avm-test-spec" }
+# report.json (slice 6); both are already used across the workspace.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

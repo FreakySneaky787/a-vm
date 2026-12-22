@@ -1,0 +1,31 @@
+[package]
+name = "avm-cli"
+description = "A-VM command-line client `avm` (Phase 1 development client; full CLI in Phase 4)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "avm"
+path = "src/main.rs"
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+# base64 of streamed guest output.
+avm-guest = { path = "../avm-guest" }
+avm-ipc = { path = "../avm-ipc" }
+# Agent setup (`avm mcp install`, ADR-0028).
+avm-mcp = { path = "../avm-mcp" }
+clap = { version = "4.6", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# The JSON contract tests run `avmd` in the test process (ADR-0029).
+avmd = { path = "../avmd" }
+avm-qemu = { path = "../avm-qemu" }
+avm-storage = { path = "../avm-storage" }
+
+[lints]
+workspace = true

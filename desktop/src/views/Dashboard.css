@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.dash-section { display: flex; flex-direction: column; gap: var(--space-3); padding-top: var(--space-5); border-top: 1px solid var(--color-border); }
+.dash-section p { margin: 0; }
+.section-error { color: var(--color-failure-text); white-space: pre-wrap; }

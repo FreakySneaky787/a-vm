@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "runtimes": [
+    {
+      "id": "qemu-11.1.0-w64-20260811",
+      "platform": "windows-x86_64",
+      "version": "11.1.0",
+      "install_dir_name": "qemu-11.1.0",
+      "source": {
+        "publisher": "QEMU for Windows by Stefan Weil, linked from qemu.org/download",
+        "url": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe",
+        "installer_sha512": "5bcf9eed634e8575a37b74f445af41a2fe4106da512d0c30c368301d4c105037fdfab40a5287367a28a957624cddebbc8c07e16c88ab6634f554cdf3d16bf543",
+        "installer_bytes": 206615928,
+        "signature": "Authenticode signer CN=Universität Mannheim; certificate outside its validity period (Get-AuthenticodeSignature: UnknownError). Integrity relies on the pinned SHA-512, which matches the publisher's .sha512 file.",
+        "checked": "2026-12-09"
+      },
+      "license": "QEMU: GPL-2.0-only (see COPYING in the install directory); bundled libraries and firmware keep their own licenses (COPYING.LIB, share/edk2-licenses.txt). Not covered by A-VM's Apache-2.0 license.",
+      "executables": {
+        "qemu-system-x86_64.exe": "7da45a2dc8ae6b780c0b0e0a3602c54874afac1170ba408f053cd42fa138254dcc6af2ef7b5e9d641b8917365fcdffad1413d2da1cc538daf15565d0607bbec1",
+        "qemu-img.exe": "717f1d2a9a7290f4d18396c17414ef4bf1b2cf8d1fff47d07b483c586b3b63b175834fe7638446ac0e82e570e045fd434a0a5ed71f437e3ee7318be101891210"
+      },
+      "code_set": {
+        "rule": "dlls+executables",
+        "files": 116,
+        "sha512": "fa77aa2b57547e1b35e375a80832dbfff793b24bfd482da3fbb5177104c1a205316f9fe26c3ed2671572a680401e3cf785dbdf286fc0b9b436ba587f0b754d59"
+      }
+    }
+  ]
+}

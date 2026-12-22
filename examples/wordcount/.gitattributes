@@ -1,0 +1,3 @@
+# Keep every byte as written: the scripts run in Linux and Windows guests,
+# and the result is compared byte for byte.
+* -text

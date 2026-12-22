@@ -1,0 +1,13 @@
+{
+  "name": "debian-live",
+  "description": "The Debian live ISO \"standard\" (no desktop) for amd64: the real fixture of ISO templates with a serial console login. Its live account is user, password live. Used by crates/avmd/tests/live_iso_debian.rs; not bundled with A-VM.",
+  "version": "13.8.0",
+  "file": "debian-live-13.8.0-amd64-standard.iso",
+  "url": "https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/",
+  "publisher": "Debian CD team. SHA512SUMS is signed with the Debian CD signing key, whose fingerprint debian.org/CD/verify lists.",
+  "signing_key": "DF9B9C49EAA9298432589D76DA87E80D6294BE9B",
+  "sha512": "ad6ecd351993f03a5863f73f0cf5a06a43c230a5fa73d6823fe6d11c8dd2eeb6df43da5153a01c6fa1c4356c5c77a22910a81c8d2e47987df5a20138fd31ebcf",
+  "size": "2024095744",
+  "license": "Debian's own licenses for the packages it contains; see the ISO. Not covered by A-VM's Apache-2.0 license.",
+  "checked": "2026-12-21"
+}

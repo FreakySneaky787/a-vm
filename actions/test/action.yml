@@ -1,0 +1,665 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs an A-VM test suite on a self-hosted runner and reports it to GitHub
+# (docs/GITHUB_ACTIONS.md): the per-run Markdown report as the job
+# summary, the run's directory (report.json, junit.xml, step logs, artifacts)
+# as a workflow artifact, and avm's exit code as the step's result.
+#
+# A thin layer over the documented CLI (docs/CLI_JSON.md): no orchestration
+# here. Bash steps on Linux runners, Windows PowerShell 5.1 steps on Windows
+# runners. Inputs reach the scripts only through environment variables,
+# never pasted into script text.
+
+name: A-VM test suite
+description: Run an A-VM test suite in local VMs on a self-hosted runner and report the result.
+author: A-VM
+
+inputs:
+  suite:
+    description: The suite file (YAML), relative to the working directory (the checkout). May be left out with `iso`; the action then runs A-VM's starter suite for the ISO.
+    required: false
+    default: ""
+  iso:
+    description: Test this Linux live ISO (a file on the runner, for example built or downloaded earlier in the job). The action makes a temporary template from it, which the suite calls `iso`, and deletes it afterwards. The ISO is only read.
+    required: false
+    default: ""
+  iso-firmware:
+    description: With iso, `bios` or `uefi`. Default avm's own. Use a matrix to test both.
+    required: false
+    default: ""
+  iso-login:
+    description: With iso, the live system's own user. A-VM logs in on a serial console, so the suite can run commands. Needs iso-password.
+    required: false
+    default: ""
+  iso-password:
+    description: With iso-login, that user's password.
+    required: false
+    default: ""
+  iso-ready-text:
+    description: With iso and without iso-login, the live system is ready once this text appears on its serial port. Default a still screen.
+    required: false
+    default: ""
+  iso-boot-menu-enter:
+    description: With iso, press Enter once the boot menu stands still (`true` or `false`).
+    required: false
+    default: "true"
+  targets:
+    description: Run only these targets of the suite (names separated by spaces or new lines). Empty runs all.
+    required: false
+    default: ""
+  avm:
+    description: The avm program (avmd must be next to it). Default the runner's AVM_CLI, else avm on PATH.
+    required: false
+    default: ""
+  vm:
+    description: Run the suite's one target on this VM of the runner's A-VM instead of a new one (persistent mode, `avm test run --vm`). A stopped VM is started for the job and stopped again afterwards.
+    required: false
+    default: ""
+  artifact-name:
+    description: Name of the uploaded artifact. Default a-vm-<run id>.
+    required: false
+    default: ""
+  retention-days:
+    description: Days GitHub keeps the artifact.
+    required: false
+    default: "7"
+
+outputs:
+  run-id:
+    description: The A-VM run id; empty if the run did not start.
+    value: ${{ steps.start-linux.outputs.run-id || steps.start-windows.outputs.run-id }}
+  result:
+    description: passed, failed, error or cancelled; empty if the run did not start.
+    value: ${{ steps.wait-linux.outputs.state || steps.wait-windows.outputs.state || steps.cancel-linux.outputs.state || steps.cancel-windows.outputs.state }}
+
+runs:
+  using: composite
+  steps:
+    # D2: the runner's host runs workflow steps. In a public repository
+    # anyone could change the workflow in a pull request, so the action runs
+    # only where the repository is known to be private.
+    - name: Refuse public repositories
+      if: github.event.repository.private != true && runner.os != 'Windows'
+      shell: bash
+      run: |
+        echo "::error title=A-VM::This repository is public or its visibility is unknown for this event. A-VM's action runs only in private repositories: a workflow's steps run on the runner's host. See docs/GITHUB_ACTIONS.md in the A-VM repository."
+        exit 1
+
+    - name: Refuse public repositories
+      if: github.event.repository.private != true && runner.os == 'Windows'
+      shell: powershell
+      run: |
+        Write-Output "::error title=A-VM::This repository is public or its visibility is unknown for this event. A-VM's action runs only in private repositories: a workflow's steps run on the runner's host. See docs/GITHUB_ACTIONS.md in the A-VM repository."
+        exit 1
+
+    # An ISO becomes a template of this job only. Its name
+    # is an output of a step of its own, so that the clean-up knows it
+    # whenever the job is cancelled.
+    - name: Name the ISO's template
+      id: iso-linux
+      if: inputs.iso != '' && runner.os != 'Windows'
+      shell: bash
+      env:
+        AVM_ISO: ${{ inputs.iso }}
+        AVM_VM: ${{ inputs.vm }}
+      run: |
+        set -uo pipefail
+        if [ -n "$AVM_VM" ]; then
+          echo "::error title=A-VM::iso and vm do not go together: an ISO is tested in a new VM"
+          exit 1
+        fi
+        base="$(basename -- "$AVM_ISO")"
+        base="$(printf '%s' "${base%.*}" | LC_ALL=C tr -c 'A-Za-z0-9_-' '-' | LC_ALL=C sed 's/^[-_]*//' | cut -c1-24)"
+        id="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+        echo "base=${base:-iso}" >>"$GITHUB_OUTPUT"
+        echo "name=${base:-iso}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$id" >>"$GITHUB_OUTPUT"
+
+    - name: Name the ISO's template
+      id: iso-windows
+      if: inputs.iso != '' && runner.os == 'Windows'
+      shell: powershell
+      env:
+        AVM_ISO: ${{ inputs.iso }}
+        AVM_VM: ${{ inputs.vm }}
+      run: |
+        if ($env:AVM_VM) {
+          Write-Output "::error title=A-VM::iso and vm do not go together: an ISO is tested in a new VM"
+          exit 1
+        }
+        $base = ($env:AVM_ISO -split '[\\/]')[-1] -replace '\.[^.]*$', ''
+        $base = ($base -replace '[^A-Za-z0-9_-]', '-').TrimStart('-', '_')
+        if ($base.Length -gt 24) { $base = $base.Substring(0, 24) }
+        if (-not $base) { $base = 'iso' }
+        $id = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "base=$base`nname=$base-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)-$id`n", $utf8)
+
+    # Copies the ISO and boots it once. An ISO that does not get ready fails
+    # the job here, with the reason in the summary and the last screen and
+    # the logs of that boot as the job's artifact.
+    - name: Boot the ISO once
+      id: template-linux
+      if: inputs.iso != '' && runner.os != 'Windows'
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_ISO: ${{ inputs.iso }}
+        AVM_FIRMWARE: ${{ inputs.iso-firmware }}
+        AVM_LOGIN: ${{ inputs.iso-login }}
+        AVM_PASSWORD: ${{ inputs.iso-password }}
+        AVM_READY_TEXT: ${{ inputs.iso-ready-text }}
+        AVM_MENU_ENTER: ${{ inputs.iso-boot-menu-enter }}
+        AVM_ARTIFACT: ${{ inputs.artifact-name }}
+        TEMPLATE: ${{ steps.iso-linux.outputs.name }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        set -uo pipefail
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        args=(--json template create "--name=$TEMPLATE" "--iso=$AVM_ISO" --os linux --no-wait)
+        [ -z "$AVM_FIRMWARE" ] || args+=("--firmware=$AVM_FIRMWARE")
+        [ -z "$AVM_READY_TEXT" ] || args+=("--ready-text=$AVM_READY_TEXT")
+        [ "$AVM_MENU_ENTER" != false ] || args+=(--no-boot-menu-enter)
+        [ -z "$AVM_LOGIN" ] || args+=("--login=$AVM_LOGIN")
+        # The password goes to stdin only.
+        if ! printf '%s\n' "$AVM_PASSWORD" | "$AVM_BIN" "${args[@]}" >/dev/null; then
+          echo "::error title=A-VM::the ISO was refused; avm's error is above"
+          printf '## A-VM: the ISO was refused\n\nSee the log of the step "Boot the ISO once".\n' >>"$GITHUB_STEP_SUMMARY"
+          exit 1
+        fi
+        out="$(mktemp "${RUNNER_TEMP:-/tmp}/a-vm-iso.XXXXXX")"
+        while :; do
+          "$AVM_BIN" --json template show "$TEMPLATE" >"$out" || { rm -f "$out"; exit 1; }
+          state="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["state"])' "$out")"
+          [ "$state" = building ] || break
+          sleep 2
+        done
+        if [ "$state" = ready ]; then
+          echo "The ISO is ready: template $TEMPLATE"
+          rm -f "$out"
+          exit 0
+        fi
+        echo "::error title=A-VM::the ISO did not get ready; the reason is in the job summary"
+        python3 -I - "$out" "${RUNNER_TEMP:-/tmp}/$TEMPLATE" "$AVM_ARTIFACT" <<'EOF'
+        import json, os, re, shutil, sys, uuid
+        t = json.load(open(sys.argv[1], encoding="utf-8"))
+        dest, artifact = sys.argv[2], sys.argv[3] or "a-vm-" + t["name"]
+        error = t.get("error") or "no reason given"
+        # The guest wrote parts of it: no workflow commands from there, and
+        # no end of the summary's code block.
+        token = uuid.uuid4().hex
+        print("::stop-commands::" + token, error, "::" + token + "::", sep="\n")
+        fence = "~" * max([5, *map(len, re.findall("~+", error))]) + "~"
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+            f.write("## A-VM: the ISO did not get ready\n\n" + fence + "text\n" + error + "\n" + fence + "\n")
+        os.makedirs(dest)
+        home = os.path.dirname(t["disk_path"])
+        for folder in (home, os.path.join(home, "probe")):
+            for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+                if name.endswith((".png", ".log")):
+                    shutil.copyfile(os.path.join(folder, name), os.path.join(dest, name))
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write("dir=" + dest + "\nartifact=" + artifact + "\n")
+        EOF
+        rm -f "$out"
+        exit 1
+
+    - name: Boot the ISO once
+      id: template-windows
+      if: inputs.iso != '' && runner.os == 'Windows'
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_ISO: ${{ inputs.iso }}
+        AVM_FIRMWARE: ${{ inputs.iso-firmware }}
+        AVM_LOGIN: ${{ inputs.iso-login }}
+        AVM_PASSWORD: ${{ inputs.iso-password }}
+        AVM_READY_TEXT: ${{ inputs.iso-ready-text }}
+        AVM_MENU_ENTER: ${{ inputs.iso-boot-menu-enter }}
+        AVM_ARTIFACT: ${{ inputs.artifact-name }}
+        TEMPLATE: ${{ steps.iso-windows.outputs.name }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [Console]::OutputEncoding = $utf8
+        # What PowerShell pipes to avm's stdin (the password): both, or the
+        # runner's UTF-8 console puts a byte order mark in front.
+        [Console]::InputEncoding = $utf8
+        $OutputEncoding = $utf8
+        function Add-Summary($text) { [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $text, $utf8) }
+        # Windows PowerShell puts quotes around a program's argument with
+        # spaces, but escapes neither quotes in it nor a backslash at its end.
+        function Format-Arg($text) {
+          $text = $text -replace '(\\*)"', '$1$1\"'
+          if ($text -match '\s') { $text -replace '(\\+)$', '$1$1' } else { $text }
+        }
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        $avmArgs = @('--json', 'template', 'create', "--name=$($env:TEMPLATE)", "--iso=$($env:AVM_ISO)", '--os', 'linux', '--no-wait')
+        if ($env:AVM_FIRMWARE) { $avmArgs += "--firmware=$($env:AVM_FIRMWARE)" }
+        if ($env:AVM_READY_TEXT) { $avmArgs += "--ready-text=$(Format-Arg $env:AVM_READY_TEXT)" }
+        if ($env:AVM_MENU_ENTER -eq 'false') { $avmArgs += '--no-boot-menu-enter' }
+        if ($env:AVM_LOGIN) { $avmArgs += "--login=$(Format-Arg $env:AVM_LOGIN)" }
+        # The password goes to stdin only.
+        "$($env:AVM_PASSWORD)" | & $avm @avmArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+          Write-Output "::error title=A-VM::the ISO was refused; avm's error is above"
+          Add-Summary "## A-VM: the ISO was refused`n`nSee the log of the step `"Boot the ISO once`".`n"
+          exit 1
+        }
+        while ($true) {
+          $shown = & $avm --json template show $env:TEMPLATE
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $t = ($shown -join "`n") | ConvertFrom-Json
+          if ($t.state -ne 'building') { break }
+          Start-Sleep -Seconds 2
+        }
+        if ($t.state -eq 'ready') {
+          Write-Output "The ISO is ready: template $($env:TEMPLATE)"
+          exit 0
+        }
+        Write-Output "::error title=A-VM::the ISO did not get ready; the reason is in the job summary"
+        $why = if ($t.error) { $t.error } else { 'no reason given' }
+        # The guest wrote parts of it: no workflow commands from there, and
+        # no end of the summary's code block.
+        $token = [Guid]::NewGuid().ToString('N')
+        Write-Output "::stop-commands::$token" $why "::${token}::"
+        $fence = '~~~~~~'
+        while ($why.Contains($fence)) { $fence += '~' }
+        Add-Summary "## A-VM: the ISO did not get ready`n`n${fence}text`n$why`n$fence`n"
+        $dest = Join-Path $env:RUNNER_TEMP $env:TEMPLATE
+        New-Item -ItemType Directory $dest | Out-Null
+        $dir = [IO.Path]::GetDirectoryName($t.disk_path)
+        foreach ($folder in @($dir, (Join-Path $dir 'probe'))) {
+          if (-not (Test-Path -LiteralPath $folder)) { continue }
+          Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Extension -in '.png', '.log' } |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $dest }
+        }
+        $name = if ($env:AVM_ARTIFACT) { $env:AVM_ARTIFACT } else { "a-vm-$($t.name)" }
+        [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "dir=$dest`nartifact=$name`n", $utf8)
+        exit 1
+
+    # The run is started detached, so that its id is a step output before
+    # anything can cancel the job. A cancelled job then cancels the run
+    # explicitly ("Cancel the run"), and its report and files are still
+    # published. Watching a run does not cancel it on a disconnect.
+    - name: Start the run
+      id: start-linux
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_SUITE: ${{ inputs.suite }}
+        AVM_TARGETS: ${{ inputs.targets }}
+        AVM_ARTIFACT: ${{ inputs.artifact-name }}
+        AVM_VM: ${{ inputs.vm }}
+        TEMPLATE: ${{ steps.iso-linux.outputs.name }}
+        ISO_NAME: ${{ steps.iso-linux.outputs.base }}
+        # A job's processes carry this and the runner ends them after the
+        # job. avmd, started on demand by avm, must outlive the job: it owns
+        # the VMs of other jobs and of the user.
+        RUNNER_TRACKING_ID: ""
+      run: |
+        set -uo pipefail
+        set -f
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        fail() { echo "::error title=A-VM::$1"; echo "exit-code=2" >>"$GITHUB_OUTPUT"; exit 0; }
+        use=()
+        if [ -n "$TEMPLATE" ] && [ -n "$AVM_SUITE" ]; then
+          use=(--use-template "iso=$TEMPLATE")
+        elif [ -n "$TEMPLATE" ]; then
+          AVM_SUITE="${RUNNER_TEMP:-/tmp}/$TEMPLATE.yaml"
+          # Named after the ISO, not after this job's template, so that every
+          # job's report has the same names.
+          "$AVM_BIN" test init --template "$TEMPLATE" --dry-run >"$AVM_SUITE" || fail "no starter suite for the ISO"
+          sed -i "s/$TEMPLATE/$ISO_NAME/g" "$AVM_SUITE"
+          use=(--use-template "$ISO_NAME=$TEMPLATE")
+        elif [ -z "$AVM_SUITE" ]; then
+          fail "give the action a suite or an iso"
+        fi
+        args=(--json test run "$AVM_SUITE" --detach "${use[@]}")
+        for t in $AVM_TARGETS; do args+=(--target "$t"); done
+        if [ -n "$AVM_VM" ]; then
+          # Persistent mode needs a running VM; start it for this job only.
+          state="$("$AVM_BIN" --json vm show "$AVM_VM" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["state"])')" \
+            || fail "no VM $AVM_VM in the runner's A-VM"
+          if [ "$state" != running ]; then
+            "$AVM_BIN" vm start "$AVM_VM" >/dev/null || fail "cannot start VM $AVM_VM"
+            echo "vm-started=true" >>"$GITHUB_OUTPUT"
+          fi
+          "$AVM_BIN" vm wait-ready "$AVM_VM" --timeout 900 || fail "VM $AVM_VM did not become ready"
+          args+=(--vm "$AVM_VM")
+        fi
+        out="$(mktemp "${RUNNER_TEMP:-/tmp}/a-vm-run.XXXXXX")"
+        if ! "$AVM_BIN" "${args[@]}" >"$out"; then
+          rm -f "$out"
+          fail "the run did not start; avm's error is above"
+        fi
+        python3 -I - "$out" "$AVM_ARTIFACT" >>"$GITHUB_OUTPUT" <<'EOF'
+        import json, sys
+        run = json.load(open(sys.argv[1], encoding="utf-8"))
+        print("run-id=" + run["id"])
+        print("dir=" + run["dir"])
+        print("artifact=" + (sys.argv[2] or "a-vm-" + run["id"]))
+        EOF
+        rm -f "$out"
+
+    - name: Start the run
+      id: start-windows
+      if: runner.os == 'Windows'
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_SUITE: ${{ inputs.suite }}
+        AVM_TARGETS: ${{ inputs.targets }}
+        AVM_ARTIFACT: ${{ inputs.artifact-name }}
+        AVM_VM: ${{ inputs.vm }}
+        TEMPLATE: ${{ steps.iso-windows.outputs.name }}
+        ISO_NAME: ${{ steps.iso-windows.outputs.base }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        # avm writes UTF-8; read it as such, not in the OEM code page.
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        function Add-Output($text) { [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$text`n", $utf8) }
+        function Stop-Step($why) { Write-Output "::error title=A-VM::$why"; Add-Output 'exit-code=2'; exit 0 }
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        $suite = $env:AVM_SUITE
+        $use = @()
+        if ($env:TEMPLATE -and $suite) {
+          $use = @('--use-template', "iso=$($env:TEMPLATE)")
+        } elseif ($env:TEMPLATE) {
+          $suite = Join-Path $env:RUNNER_TEMP "$($env:TEMPLATE).yaml"
+          $yaml = & $avm test init --template $env:TEMPLATE --dry-run
+          if ($LASTEXITCODE -ne 0) { Stop-Step 'no starter suite for the ISO' }
+          # Named after the ISO, not after this job's template, so that every
+          # job's report has the same names.
+          $yaml = ($yaml -join "`n").Replace($env:TEMPLATE, $env:ISO_NAME)
+          [IO.File]::WriteAllText($suite, "$yaml`n", $utf8)
+          $use = @('--use-template', "$($env:ISO_NAME)=$($env:TEMPLATE)")
+        } elseif (-not $suite) {
+          Stop-Step 'give the action a suite or an iso'
+        }
+        $avmArgs = @('--json', 'test', 'run', $suite, '--detach') + $use
+        foreach ($t in ($env:AVM_TARGETS -split '\s+')) {
+          if ($t) { $avmArgs += @('--target', $t) }
+        }
+        if ($env:AVM_VM) {
+          # Persistent mode needs a running VM; start it for this job only.
+          $shown = & $avm --json vm show $env:AVM_VM
+          if ($LASTEXITCODE -ne 0) { Stop-Step "no VM $($env:AVM_VM) in the runner's A-VM" }
+          $state = (($shown -join "`n") | ConvertFrom-Json).state
+          if ($state -ne 'running') {
+            & $avm vm start $env:AVM_VM | Out-Null
+            if ($LASTEXITCODE -ne 0) { Stop-Step "cannot start VM $($env:AVM_VM)" }
+            Add-Output 'vm-started=true'
+          }
+          & $avm vm wait-ready $env:AVM_VM --timeout 900
+          if ($LASTEXITCODE -ne 0) { Stop-Step "VM $($env:AVM_VM) did not become ready" }
+          $avmArgs += @('--vm', $env:AVM_VM)
+        }
+        $out = & $avm @avmArgs
+        if ($LASTEXITCODE -ne 0) { Stop-Step "the run did not start; avm's error is above" }
+        $run = (($out | Where-Object { $_ -ne $null }) -join "`n") | ConvertFrom-Json
+        $name = if ($env:AVM_ARTIFACT) { $env:AVM_ARTIFACT } else { "a-vm-$($run.id)" }
+        Add-Output (@("run-id=$($run.id)", "dir=$($run.dir)", "artifact=$name") -join "`n")
+        exit 0
+
+    - name: Wait for the run
+      id: wait-linux
+      if: runner.os != 'Windows' && steps.start-linux.outputs.run-id != ''
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-linux.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        set -uo pipefail
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        out="$(mktemp "${RUNNER_TEMP:-/tmp}/a-vm-run.XXXXXX")"
+        code=0
+        "$AVM_BIN" --json test watch "$RUN_ID" >"$out" || code=$?
+        echo "exit-code=$code" >>"$GITHUB_OUTPUT"
+        if [ -s "$out" ]; then
+          python3 -I -c 'import json, sys; print("state=" + json.load(open(sys.argv[1], encoding="utf-8"))["state"])' "$out" >>"$GITHUB_OUTPUT"
+        fi
+        rm -f "$out"
+        exit 0
+
+    - name: Wait for the run
+      id: wait-windows
+      if: runner.os == 'Windows' && steps.start-windows.outputs.run-id != ''
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-windows.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        $out = & $avm --json test watch $env:RUN_ID
+        $lines = @("exit-code=$LASTEXITCODE")
+        $text = ($out | Where-Object { $_ -ne $null }) -join "`n"
+        if ($text.Trim()) { $lines += "state=$(($text | ConvertFrom-Json).state)" }
+        [IO.File]::AppendAllText($env:GITHUB_OUTPUT, (($lines -join "`n") + "`n"), $utf8)
+        exit 0
+
+    # A cancelled job (by hand, by a newer push, or by its timeout) ends the
+    # run, which deletes its disposable VMs.
+    - name: Cancel the run
+      id: cancel-linux
+      if: cancelled() && runner.os != 'Windows' && steps.start-linux.outputs.run-id != ''
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-linux.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        if "$AVM_BIN" test cancel "$RUN_ID"; then
+          echo "state=cancelled" >>"$GITHUB_OUTPUT"
+        else
+          echo "::warning title=A-VM::could not cancel run $RUN_ID; it may have ended already"
+        fi
+
+    - name: Cancel the run
+      id: cancel-windows
+      if: cancelled() && runner.os == 'Windows' && steps.start-windows.outputs.run-id != ''
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-windows.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        & $avm test cancel $env:RUN_ID
+        if ($LASTEXITCODE -eq 0) {
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "state=cancelled`n", $utf8)
+        } else {
+          Write-Output "::warning title=A-VM::could not cancel run $($env:RUN_ID); it may have ended already"
+        }
+        exit 0
+
+    - name: Write the job summary
+      if: always() && runner.os != 'Windows' && steps.start-linux.outcome == 'success'
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-linux.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        set -uo pipefail
+        set -f
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        if [ -z "$RUN_ID" ]; then
+          printf '## A-VM: the run did not start\n\nSee the log of the step "Start the run".\n' >>"$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        if ! "$AVM_BIN" test report "$RUN_ID" >>"$GITHUB_STEP_SUMMARY"; then
+          echo "::warning title=A-VM::no report for run $RUN_ID"
+        fi
+
+    - name: Write the job summary
+      if: always() && runner.os == 'Windows' && steps.start-windows.outcome == 'success'
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        RUN_ID: ${{ steps.start-windows.outputs.run-id }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        if (-not $env:RUN_ID) {
+          $text = "## A-VM: the run did not start`n`nSee the log of the step `"Start the run`".`n"
+        } else {
+          $report = & $avm test report $env:RUN_ID
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::warning title=A-VM::no report for run $env:RUN_ID"
+            exit 0
+          }
+          $text = (($report | Where-Object { $_ -ne $null }) -join "`n") + "`n"
+        }
+        [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $text, $utf8)
+        exit 0
+
+    # GitHub's own action (MIT), pinned to the commit of v7.0.2.
+    - name: Upload the run's files
+      if: always() && (steps.start-linux.outputs.dir != '' || steps.start-windows.outputs.dir != '' || steps.template-linux.outputs.dir != '' || steps.template-windows.outputs.dir != '')
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.start-linux.outputs.artifact || steps.start-windows.outputs.artifact || steps.template-linux.outputs.artifact || steps.template-windows.outputs.artifact }}
+        path: ${{ steps.start-linux.outputs.dir || steps.start-windows.outputs.dir || steps.template-linux.outputs.dir || steps.template-windows.outputs.dir }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: warn
+
+    - name: Stop the VM
+      if: always() && runner.os != 'Windows' && steps.start-linux.outputs.vm-started == 'true'
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_VM: ${{ inputs.vm }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        "$AVM_BIN" vm stop "$AVM_VM" --timeout 300 --force-after-timeout >/dev/null \
+          || echo "::warning title=A-VM::could not stop VM $AVM_VM"
+
+    - name: Stop the VM
+      if: always() && runner.os == 'Windows' && steps.start-windows.outputs.vm-started == 'true'
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        AVM_VM: ${{ inputs.vm }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        & $avm vm stop $env:AVM_VM --timeout 300 --force-after-timeout | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Output "::warning title=A-VM::could not stop VM $($env:AVM_VM)" }
+        exit 0
+
+    # Also after a failure or a cancel, and while the ISO still boots. The
+    # run has ended by now, so nothing uses the template.
+    - name: Delete the ISO's template
+      if: always() && runner.os != 'Windows' && steps.iso-linux.outputs.name != ''
+      shell: bash
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        TEMPLATE: ${{ steps.iso-linux.outputs.name }}
+        BUILD: ${{ steps.template-linux.outcome }}
+        START: ${{ steps.start-linux.outcome }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        set -uo pipefail
+        AVM_BIN="${AVM_INPUT_BIN:-${AVM_CLI:-avm}}"
+        rm -f "${RUNNER_TEMP:-/tmp}/$TEMPLATE.yaml"
+        # A cancel can hit while avmd is still taking a request: the template
+        # may come a moment later, or a run whose id the job never got uses it.
+        tries=1
+        case "$BUILD $START" in *cancelled*) tries=10 ;; esac
+        err="$(mktemp "${RUNNER_TEMP:-/tmp}/a-vm-del.XXXXXX")"
+        while :; do
+          if [ "$START" = cancelled ]; then
+            "$AVM_BIN" --json test runs 2>/dev/null | python3 -I -c '
+        import json, sys
+        for run in json.load(sys.stdin):
+            if run["state"] not in ("passed", "failed", "error", "cancelled") and any(t["template"] == sys.argv[1] for t in run["targets"]):
+                print(run["id"])
+        ' "$TEMPLATE" | while read -r id; do "$AVM_BIN" test cancel "$id" || true; done || true
+          fi
+          if "$AVM_BIN" --json template delete "$TEMPLATE" --yes --stop-build >/dev/null 2>"$err"; then
+            echo "deleted template $TEMPLATE"
+            break
+          fi
+          tries=$((tries - 1))
+          if [ "$tries" -le 0 ]; then
+            # -32010: there is no such template, so nothing is left.
+            grep -q -e '-32010' "$err" || { cat "$err"; echo "::warning title=A-VM::could not delete template $TEMPLATE; delete it with: avm template delete $TEMPLATE --yes"; }
+            break
+          fi
+          sleep 1
+        done
+        rm -f "$err"
+
+    - name: Delete the ISO's template
+      if: always() && runner.os == 'Windows' && steps.iso-windows.outputs.name != ''
+      shell: powershell
+      env:
+        AVM_INPUT_BIN: ${{ inputs.avm }}
+        TEMPLATE: ${{ steps.iso-windows.outputs.name }}
+        BUILD: ${{ steps.template-windows.outcome }}
+        START: ${{ steps.start-windows.outcome }}
+        RUNNER_TRACKING_ID: ""
+      run: |
+        # avm's "not found" on stderr is an answer here, not a failure.
+        $ErrorActionPreference = 'Continue'
+        $avm = if ($env:AVM_INPUT_BIN) { $env:AVM_INPUT_BIN } elseif ($env:AVM_CLI) { $env:AVM_CLI } else { 'avm' }
+        $suite = Join-Path $env:RUNNER_TEMP "$($env:TEMPLATE).yaml"
+        if (Test-Path -LiteralPath $suite) { Remove-Item -LiteralPath $suite }
+        # A cancel can hit while avmd is still taking a request: the template
+        # may come a moment later, or a run whose id the job never got uses it.
+        $tries = if ('cancelled' -in $env:BUILD, $env:START) { 10 } else { 1 }
+        while ($true) {
+          if ($env:START -eq 'cancelled') {
+            $runs = (& $avm --json test runs 2>$null) -join "`n" | ConvertFrom-Json
+            foreach ($run in $runs) {
+              if ($run.state -in 'passed', 'failed', 'error', 'cancelled') { continue }
+              if ($run.targets.template -contains $env:TEMPLATE) { & $avm test cancel $run.id }
+            }
+          }
+          $said = (& $avm --json template delete $env:TEMPLATE --yes --stop-build 2>&1 | Out-String)
+          if ($LASTEXITCODE -eq 0) { Write-Output "deleted template $($env:TEMPLATE)"; break }
+          $tries--
+          if ($tries -le 0) {
+            # -32010: there is no such template, so nothing is left.
+            if ($said -notmatch '-32010') {
+              Write-Output $said
+              Write-Output "::warning title=A-VM::could not delete template $($env:TEMPLATE); delete it with: avm template delete $($env:TEMPLATE) --yes"
+            }
+            break
+          }
+          Start-Sleep -Seconds 1
+        }
+        exit 0
+
+    - name: Report the result
+      if: always() && !cancelled() && runner.os != 'Windows' && steps.start-linux.outcome == 'success'
+      shell: bash
+      env:
+        CODE: ${{ steps.wait-linux.outputs.exit-code || steps.start-linux.outputs.exit-code }}
+        STATE: ${{ steps.wait-linux.outputs.state }}
+        RUN_ID: ${{ steps.start-linux.outputs.run-id }}
+      run: |
+        if [ -n "$RUN_ID" ]; then echo "A-VM run $RUN_ID: ${STATE:-unknown}"; fi
+        exit "${CODE:-2}"
+
+    - name: Report the result
+      if: always() && !cancelled() && runner.os == 'Windows' && steps.start-windows.outcome == 'success'
+      shell: powershell
+      env:
+        CODE: ${{ steps.wait-windows.outputs.exit-code || steps.start-windows.outputs.exit-code }}
+        STATE: ${{ steps.wait-windows.outputs.state }}
+        RUN_ID: ${{ steps.start-windows.outputs.run-id }}
+      run: |
+        if ($env:RUN_ID) { Write-Output "A-VM run $($env:RUN_ID): $($env:STATE)" }
+        if ($env:CODE) { exit [int]$env:CODE } else { exit 2 }

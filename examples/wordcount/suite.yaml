@@ -1,0 +1,40 @@
+# A-VM test suite for the wordcount example.
+# Check it with: avm test validate examples/wordcount/suite.yaml
+schema: 1
+name: wordcount
+description: Build and run wordcount with each guest's own compiler.
+project:
+  path: .
+  dest: wordcount
+  exclude: [out, suite.yaml]
+targets:
+  - template: deb
+    name: debian
+  - template: win11
+    name: windows-11
+setup:
+  - name: install the C compiler
+    when: linux
+    run: [sudo, -n, env, DEBIAN_FRONTEND=noninteractive, sh, -c,
+          "apt-get -qq update && apt-get -qq install -y gcc libc6-dev"]
+    timeout_secs: 900
+steps:
+  - name: build and run (Linux)
+    when: linux
+    run: [sh, build.sh]
+    expect:
+      stdout:
+        contains: ["wordcount: ok"]
+        matches: ['ok \(Linux x86_64\)']
+      files: [out/result.txt]
+  - name: build and run (Windows)
+    when: windows
+    run: [powershell.exe, -NoProfile, -ExecutionPolicy, Bypass, -File, build.ps1]
+    timeout_secs: 900
+    expect:
+      stdout:
+        contains: ["wordcount: ok"]
+      files: [out/result.txt]
+artifacts:
+  - path: wordcount/out
+preserve_on_failure: false

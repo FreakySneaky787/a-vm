@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/avm-domain",
+    "crates/avm-guest",
+    "crates/avm-qemu",
+    "crates/avm-storage",
+    "crates/avm-ipc",
+    "crates/avm-vm",
+    "crates/avm-test-spec",
+    "crates/avm-test-engine",
+    "crates/avm-console",
+    "crates/avm-controller",
+    "crates/avmd",
+    "crates/avm-cli",
+    "crates/avm-mcp",
+    "crates/avm-desktop",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+# `deny`, not `forbid`: only the modules listed in
+# crates/avm-qemu/tests/unsafe_policy.rs may opt out (ADR-0009, ADR-0022,
+# ADR-0025).
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Hashing disk images (template bases, ISOs) in unoptimized test builds takes
+# minutes per GB; optimizing just the hash crate keeps the tests quick.
+[profile.dev.package.sha2]
+opt-level = 3

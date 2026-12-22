@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A-VM console</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd;
+               font: 14px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; gap: 12px; align-items: center; padding: 6px 10px;
+           background: #2b2b2b; }
+  #status { flex: 1; }
+  button { font: inherit; }
+  #screen { flex: 1; overflow: hidden; }
+  /* noVNC centres its canvas in both directions (margin: auto). The
+     image goes to the top instead, so a frame taller than the image has
+     its spare room below the image, not as a band above it. */
+  #screen canvas { margin: 0 auto !important; }
+</style>
+<script type="module" src="viewer.js"></script>
+</head>
+<body>
+<header>
+  <span id="status">Connecting…</span>
+  <button id="cad" disabled>Ctrl+Alt+Del</button>
+</header>
+<div id="screen"></div>
+</body>
+</html>

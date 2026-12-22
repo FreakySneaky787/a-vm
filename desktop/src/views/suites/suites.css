@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.suites-view { min-height: 0; }
+.suite-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
+.suite-tabs { display: flex; gap: var(--space-1); border-bottom: 1px solid var(--color-border); }
+.suite-tabs button { border: 0; border-bottom: 2px solid transparent; background: none; border-radius: 0; }
+.suite-tabs button[aria-selected="true"] { border-bottom-color: var(--color-accent); color: var(--color-text); }
+.suite-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 320px); gap: var(--space-4); min-height: 60vh; }
+.suite-main { min-width: 0; min-height: 0; }
+.suite-yaml { height: 70vh; border: 1px solid var(--color-border); }
+.suite-form-scroll { max-height: 70vh; overflow: auto; padding-right: var(--space-2); }
+.suite-findings { font-size: var(--text-sm); overflow: auto; max-height: 70vh; }
+.suite-findings ul { margin: 0; padding-left: var(--space-4); display: flex; flex-direction: column; gap: var(--space-1); }
+.suite-findings button.link { text-align: left; white-space: normal; }
+.suite-notice { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2); border: 1px solid var(--color-border); margin-bottom: var(--space-3); }
+.suite-notice p { margin: 0; }
+.suite-unframed { border: 0; padding: 0; margin: 0; min-width: 0; }
+.suite-form { display: flex; flex-direction: column; gap: var(--space-3); }
+.suite-group { border: 1px solid var(--color-border); padding: var(--space-3); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.suite-group > legend { font-weight: 600; padding: 0 var(--space-1); }
+.suite-row { display: flex; gap: var(--space-3); align-items: end; flex-wrap: wrap; }
+.suite-row > label:not(.check) { flex: 1 1 12rem; }
+.suite-item { display: flex; flex-direction: column; gap: var(--space-2); padding-bottom: var(--space-3); border-bottom: 1px solid var(--color-border); }
+.suite-item:last-of-type { border-bottom: 0; }
+.suite-step { display: flex; flex-direction: column; gap: var(--space-2); }

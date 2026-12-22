@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.toast-viewport {
+  position: fixed;
+  right: var(--space-5);
+  bottom: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  z-index: 10;
+}
+.toast {
+  background: var(--color-raised);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.3);
+  padding: var(--space-3) var(--space-4);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--space-2) var(--space-3);
+}
+.toast-title { grid-column: 1; font-weight: 600; }
+.toast-tone { font-weight: 600; }
+.status-info { color: var(--color-accent-text); }
+.status-success { color: var(--color-success-text); }
+.status-failure { color: var(--color-failure-text); }
+.toast-description { grid-column: 1; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.toast-close { grid-column: 2; grid-row: 1; padding: 0 var(--space-3); }
