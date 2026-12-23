@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import * as tauri from "../test/tauri";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
@@ -33,6 +33,54 @@ test("banner_hidden_while_connected", () => {
   cleanup();
   show({ state: "connecting" });
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("an_older_avmd_is_named_and_ended_only_after_a_yes", async () => {
+  tauri.answer({ replace_older_avmd: () => null });
+  show({ state: "connected", older_avmd: "0.1.0-alpha.1" });
+  expect(screen.getByRole("status").textContent).toContain("avmd 0.1.0-alpha.1 is still running");
+  fireEvent.click(screen.getByRole("button", { name: "End the old avmd…" }));
+  expect(screen.getByRole("dialog").textContent).toContain("the older A-VM cannot use it any more");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(tauri.invoke).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "End the old avmd…" }));
+  fireEvent.click(screen.getByRole("button", { name: "End it and continue" }));
+  expect(tauri.invoke).toHaveBeenCalledWith("replace_older_avmd");
+  await waitFor(() => expect(screen.getByRole("button", { name: "End the old avmd…" })).toBeTruthy());
+});
+
+test("the_lost_link_while_it_is_replaced_is_no_failure", async () => {
+  let finish: (v: unknown) => void = () => {};
+  tauri.answer({ replace_older_avmd: () => new Promise((r) => (finish = r)) });
+  const ui = (link: LinkState) => (
+    <ToastProvider>
+      <Banner link={link} />
+    </ToastProvider>
+  );
+  const { rerender } = render(ui({ state: "connected", older_avmd: "0.1.0-alpha.1" }));
+  fireEvent.click(screen.getByRole("button", { name: "End the old avmd…" }));
+  fireEvent.click(screen.getByRole("button", { name: "End it and continue" }));
+  rerender(ui(lost));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("status").textContent).toContain("Starting the new one");
+  // Had it failed, the usual banner is back.
+  await act(async () => finish(null));
+  expect(screen.getByRole("alert")).toBeTruthy();
+  rerender(ui({ state: "connected" }));
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+test("an_older_avmd_that_is_busy_says_with_what", async () => {
+  tauri.answer({
+    replace_older_avmd: () =>
+      Promise.reject({ kind: "start", message: "avmd 0.1.0-alpha.1 is still busy: 1 virtual machine." }),
+  });
+  show({ state: "connected", older_avmd: "0.1.0-alpha.1" });
+  fireEvent.click(screen.getByRole("button", { name: "End the old avmd…" }));
+  fireEvent.click(screen.getByRole("button", { name: "End it and continue" }));
+  await waitFor(() =>
+    expect(document.querySelector(".toast-description")?.textContent).toContain("still busy: 1 virtual machine"),
+  );
 });
 
 test("banner_starts_avmd", async () => {

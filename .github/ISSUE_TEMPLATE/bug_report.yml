@@ -4,7 +4,7 @@ labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: "Not for vulnerabilities: see SECURITY.md. Please remove passwords, tokens and personal paths from what you paste."
+      value: "Not for vulnerabilities: see SECURITY.md. This issue is public: read what you paste, and remove what others should not see."
   - type: textarea
     id: what
     attributes:
@@ -21,7 +21,7 @@ body:
     id: version
     attributes:
       label: A-VM version
-      placeholder: 0.1.0-alpha.1
+      placeholder: 0.1.0-alpha.2
     validations:
       required: true
   - type: dropdown
@@ -37,13 +37,8 @@ body:
       label: Guest system
       placeholder: Debian 13 from a template
   - type: textarea
-    id: doctor
+    id: report
     attributes:
-      label: Output of `avm doctor`
-      render: text
-  - type: textarea
-    id: logs
-    attributes:
-      label: Logs
-      description: "`avm vm logs <vm>`, or the messages the application showed."
+      label: Report
+      description: "In A-VM: Settings → Report a problem… → Copy, or `avm report`. The details of a virtual machine or template have the same button and add what belongs to it."
       render: text

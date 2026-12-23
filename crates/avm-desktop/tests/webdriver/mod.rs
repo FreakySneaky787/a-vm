@@ -133,7 +133,9 @@ pub struct Driver {
 
 impl Driver {
     /// Starts `tauri-driver` on two free ports and waits until it answers.
-    /// The application it starts inherits `env`.
+    /// The application it starts inherits `env`. Unless `env` says so, it
+    /// finds no list of releases: no test may ask GitHub, also where the
+    /// webview remembers a yes.
     pub fn start(tauri_driver: &Path, env: &[(&str, &OsStr)]) -> Driver {
         let (port, native) = (free_port(), free_port());
         let mut command = Command::new(tauri_driver);
@@ -142,6 +144,7 @@ impl Driver {
             .arg(port.to_string())
             .arg("--native-port")
             .arg(native.to_string())
+            .env("AVM_RELEASES_FILE", "no-releases-in-tests.json")
             .stdin(Stdio::null());
         for (k, v) in env {
             command.env(k, v);

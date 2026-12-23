@@ -166,6 +166,22 @@ fn refuse_on_live_iso(suite: &Suite, target: &str, template: &str, login: bool) 
     out
 }
 
+/// `boot: disk` on a target that boots no ISO: there is nothing to take out.
+fn refuse_boot(suite: &Suite, what: &str) -> Vec<SpecIssue> {
+    suite
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.boot.is_some())
+        .map(|(i, _)| {
+            SpecIssue::new(
+                format!("steps[{i}].boot"),
+                format!("only a target from an ISO template restarts from its disk; {what}"),
+            )
+        })
+        .collect()
+}
+
 /// The guest family of a template that can run suites.
 fn template_family(t: &TemplateRecord) -> std::result::Result<Family, String> {
     if t.state != TemplateState::Ready {
@@ -370,6 +386,9 @@ impl Controller {
         };
         let mut issues = avm_test_spec::check(&suite);
         let mut targets = Vec::new();
+        if vm.is_some() {
+            issues.extend(refuse_boot(&suite, "this run uses an existing VM"));
+        }
         {
             let store = self.store();
             let mut resolved = std::collections::HashMap::new();
@@ -394,6 +413,9 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|l| l.login_user.is_some());
                     issues.extend(refuse_on_live_iso(&suite, t.name(), &r.name, login));
+                } else if let Ok(r) = &found {
+                    let what = format!("template {:?} has a disk of its own", r.name);
+                    issues.extend(refuse_boot(&suite, &what));
                 }
                 let check = TargetCheck {
                     name: t.name().to_owned(),

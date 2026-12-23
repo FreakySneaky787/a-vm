@@ -10,6 +10,7 @@ pub mod accel;
 pub mod host;
 pub mod host_resources;
 pub mod lifecycle;
+pub mod report;
 pub mod run;
 pub mod units;
 pub mod vm;

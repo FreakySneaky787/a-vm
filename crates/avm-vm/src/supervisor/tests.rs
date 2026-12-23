@@ -99,6 +99,7 @@ struct FakeBackend {
     machines: Mutex<Vec<Shared>>,
     fail: Option<String>,
     relaunch: bool,
+    appended: Mutex<Vec<bool>>,
 }
 
 impl FakeBackend {
@@ -118,7 +119,8 @@ impl Backend for FakeBackend {
             true,
         ))
     }
-    fn launch(&self, _request: &LaunchRequest) -> Result<Box<dyn Machine>, String> {
+    fn launch(&self, request: &LaunchRequest) -> Result<Box<dyn Machine>, String> {
+        self.appended.lock().unwrap().push(request.append_serial);
         if let Some(e) = &self.fail {
             return Err(e.clone());
         }
@@ -157,6 +159,7 @@ fn request() -> LaunchRequest {
         boot_keys: false,
         boot_menu_enter: false,
         shell_serial: false,
+        append_serial: false,
     }
 }
 
@@ -584,6 +587,8 @@ fn a_relaunch_counts_as_a_boot() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(boots(&h), 2);
+    // The serial log goes on, as after a reset in place.
+    assert_eq!(*h.backend.appended.lock().unwrap(), [false, true]);
     assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
     h.join();
 }
@@ -684,4 +689,14 @@ fn send_key_and_screendump_commands_reach_the_machine() {
     assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
     h.join();
     let _ = std::fs::remove_dir_all(run_dir);
+}
+
+/// A VM that ends while someone asks for its boots has not rebooted.
+#[test]
+fn an_ended_vm_does_not_answer_with_a_boot_count() {
+    let (commands, queued) = channel();
+    let (tx, rx) = channel();
+    commands.send(Command::Boots(tx)).unwrap();
+    fail_queued(&queued);
+    assert!(rx.recv().is_err());
 }

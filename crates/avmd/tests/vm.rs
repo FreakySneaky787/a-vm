@@ -247,3 +247,52 @@ fn disks_with_real_qemu_img() {
         assert!(ok_actions.contains(&action), "{action} in {ok_actions:?}");
     }
 }
+
+#[test]
+fn a_problem_report_comes_over_the_socket() {
+    let avmd = TestAvmd::start("rep", None);
+    let mut cli = avmd.client(ClientKind::Cli);
+    cli.call(
+        "vm.create",
+        json!({"name": "customer", "guest_os": "linux"}),
+    )
+    .unwrap();
+    std::fs::write(
+        avmd.dir.log(),
+        "avmd[1]: connection 1 (cli 0.1.0) closed\navmd[1]: no VM named \"old-customer\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        avmd.dir.root().join("avm-desktop.log"),
+        "panicked at x.rs\n",
+    )
+    .unwrap();
+    let audited = |cli: &mut avm_ipc::Client| cli.call("audit.list", json!({})).unwrap();
+    let before = audited(&mut cli);
+    let report = cli
+        .call("support.report", json!({"vm": "customer"}))
+        .unwrap();
+    let text = report["text"].as_str().unwrap();
+    for part in [
+        "protocol 1.",
+        "logical CPUs",
+        "About vm-1",
+        "panicked at x.rs",
+        "avmd[1]: no VM named \"<name>\"\n",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in:\n{text}");
+    }
+    assert!(!text.contains("customer"), "{text}");
+    assert!(!text.contains("closed"), "{text}");
+    let home = std::env::var("USERPROFILE")
+        .or(std::env::var("HOME"))
+        .unwrap();
+    assert!(!text.contains(&home), "{text}");
+    assert_eq!(audited(&mut cli), before);
+
+    let unknown = cli.call("support.report", json!({"vm": "nope"}));
+    assert_eq!(rpc_code(unknown), codes::NOT_FOUND);
+    let mut mcp = avmd.client(ClientKind::Mcp);
+    let refused = mcp.call("support.report", json!({}));
+    assert_eq!(rpc_code(refused), codes::NOT_ALLOWED);
+}

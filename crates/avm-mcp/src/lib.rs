@@ -18,5 +18,5 @@ pub mod server;
 pub mod setup;
 pub mod tools;
 
-pub use avmd::{Avmd, AvmdError, AvmdLink, SideCall};
+pub use avmd::{Avmd, AvmdError, AvmdLink, Next};
 pub use server::{Detached, Server, Session, serve};

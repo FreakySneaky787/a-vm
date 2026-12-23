@@ -31,6 +31,9 @@ pub struct LaunchSpec {
     pub seed_bus: SeedBus,
     /// File that receives the guest's first serial port output.
     pub serial_log: PathBuf,
+    /// Continue an existing [`LaunchSpec::serial_log`] instead of starting
+    /// it afresh.
+    pub append_serial: bool,
     /// UNIX socket path on which QEMU serves QMP (server side, no wait).
     pub qmp_socket: Option<PathBuf>,
     /// UNIX socket path for the QEMU Guest Agent virtio-serial channel.
@@ -135,6 +138,7 @@ impl LaunchSpec {
             seed: None,
             seed_bus: SeedBus::Virtio,
             serial_log,
+            append_serial: false,
             qmp_socket: None,
             qga_socket: None,
             shell_socket: None,
@@ -224,7 +228,11 @@ pub fn build_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
         "-display".into(),
         "none".into(),
         "-chardev".into(),
-        format!("file,id=serial0,path={}", path_value(&spec.serial_log)?),
+        format!(
+            "file,id=serial0,path={}{}",
+            path_value(&spec.serial_log)?,
+            if spec.append_serial { ",append=on" } else { "" }
+        ),
         "-serial".into(),
         "chardev:serial0".into(),
     ];
@@ -969,5 +977,15 @@ mod tests {
         );
         s.vga = false;
         assert!(build_args(&s).unwrap_err().contains("display adapter"));
+    }
+
+    #[test]
+    fn the_serial_log_starts_afresh_unless_told() {
+        let mut s = LaunchSpec::new("s", Accelerator::Kvm, 512, 1, PathBuf::from("/s.log"));
+        let chardev =
+            |s: &LaunchSpec| value_after(&build_args(s).unwrap(), "-chardev")[0].to_owned();
+        assert_eq!(chardev(&s), "file,id=serial0,path=/s.log");
+        s.append_serial = true;
+        assert_eq!(chardev(&s), "file,id=serial0,path=/s.log,append=on");
     }
 }

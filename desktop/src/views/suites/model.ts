@@ -108,18 +108,19 @@ export function hasComments(text: string): boolean {
   return text.split(/\r?\n/).some((l) => /^\s*#/.test(l) || /\s#\s/.test(l.replace(/'[^']*'|"[^"]*"/g, "")));
 }
 
-/** How a step runs; the last four act on the VM (schema 2). */
-export type StepKind = "script" | "run" | "serial" | "serial_matches" | "screenshot" | "keys";
+/** How a step runs; the last five act on the VM (schema 2, `boot` schema 3). */
+export type StepKind = "script" | "run" | "serial" | "serial_matches" | "screenshot" | "keys" | "boot";
 
 export function stepKind(step: Step): StepKind {
   if (step.serial !== undefined) return "serial";
   if (step.serial_matches !== undefined) return "serial_matches";
   if (step.screenshot !== undefined) return "screenshot";
   if (step.keys !== undefined) return "keys";
+  if (step.boot !== undefined) return "boot";
   return step.run !== undefined ? "run" : "script";
 }
 
-/** Whether a step acts on the VM, which needs suite schema 2. */
+/** Whether a step acts on the VM, which needs suite schema 2 or 3. */
 export function isVmStep(step: Step): boolean {
   return !["script", "run"].includes(stepKind(step));
 }
@@ -146,6 +147,8 @@ export function withKind(step: Step, kind: StepKind): Step {
       return { ...prune(keep), screenshot: step.screenshot ?? "" };
     case "keys":
       return { ...prune({ ...keep, when_still: step.when_still }), keys: step.keys ?? [] };
+    case "boot":
+      return { ...prune({ name, when, timeout_secs }), boot: "disk" };
   }
 }
 
@@ -154,11 +157,13 @@ export function keysOf(text: string): string[] {
   return text.split(/\s+/).filter((k) => k !== "");
 }
 
-/** The suite with schema 2 once any step acts on the VM; schema 1 stays
- * otherwise, so suites that do not need it remain readable by older A-VMs. */
+/** The suite with the schema its steps need: 3 for a restart from the disk,
+ * 2 for the other steps on the VM. A lower number stays otherwise, so suites
+ * that do not need more remain readable by older A-VMs. */
 export function withSchemaFor(suite: Suite): Suite {
-  const needs = [...(suite.setup ?? []), ...suite.steps].some(isVmStep);
-  return needs && suite.schema < 2 ? { ...suite, schema: 2 } : suite;
+  const steps = [...(suite.setup ?? []), ...suite.steps];
+  const needs = steps.some((s) => s.boot !== undefined) ? 3 : steps.some(isVmStep) ? 2 : 1;
+  return suite.schema < needs ? { ...suite, schema: needs } : suite;
 }
 
 /** A new step is a command line in the guest's default shell. */

@@ -74,13 +74,18 @@ export function EditDialog({
             </label>
             <label>
               {f.firmware}
-              <select value={form.firmware} onChange={(e) => set({ firmware: e.target.value })}>
+              <select
+                value={form.firmware}
+                disabled={vm.snapshots.length > 0}
+                onChange={(e) => set({ firmware: e.target.value })}
+              >
                 {FIRMWARE.map((x) => (
                   <option key={x} value={x}>
                     {t.firmware[x]}
                   </option>
                 ))}
               </select>
+              {vm.snapshots.length > 0 && <span className="muted">{t.firmwareLocked}</span>}
             </label>
             <label>
               {f.boot}

@@ -113,7 +113,7 @@ fn unknown_fields_duplicate_keys_and_wrong_types_are_refused_with_a_location() {
 fn every_static_rule_names_its_field() {
     let cases: &[(&str, &str)] = &[
         (
-            "schema: 3\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n",
+            "schema: 4\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n",
             "schema",
         ),
         (
@@ -546,4 +546,59 @@ fn fmt_keeps_the_schema_number() {
     let yaml = to_yaml(&two);
     assert!(yaml.starts_with("schema: 2\n"), "{yaml}");
     assert_eq!(parse(&yaml).unwrap(), two);
+}
+
+/// The paths of the issues of a schema 3 suite with `rest` after its target.
+fn boot_issues(rest: &str) -> Vec<String> {
+    let yaml = format!("schema: 3\nname: t\ntargets: [{{template: iso}}]\n{rest}\n");
+    check(&parse(&yaml).unwrap())
+        .into_iter()
+        .map(|i| i.path)
+        .collect()
+}
+
+#[test]
+fn a_boot_step_checks() {
+    let ok = "steps: [{script: install}, {name: b, boot: disk, when: linux, timeout_secs: 120}, \
+              {serial: up}, {serial_matches: u.}, {keys: [ret]}, {screenshot: s}]";
+    assert_eq!(boot_issues(ok), Vec::<String>::new());
+    assert_eq!(boot_issues("steps: [{boot: disk}]"), Vec::<String>::new());
+}
+
+#[test]
+fn a_boot_step_is_refused_where_it_cannot_work() {
+    for (rest, path) in [
+        (
+            "setup: [{boot: disk}]\nsteps: [{serial: x}]",
+            "setup[0].boot",
+        ),
+        ("steps: [{boot: disk}, {boot: disk}]", "steps[1].boot"),
+        ("steps: [{boot: disk}, {serial: x}, {run: [x]}]", "steps[2]"),
+        ("steps: [{boot: disk}, {script: x}]", "steps[1]"),
+        ("steps: [{boot: disk}]\nartifacts: [{path: x}]", "artifacts"),
+        (
+            "steps: [{boot: disk, timeout_secs: 119}]",
+            "steps[0].timeout_secs",
+        ),
+        (
+            "steps: [{boot: disk, continue_on_failure: true}]",
+            "steps[0].continue_on_failure",
+        ),
+        ("steps: [{boot: disk, when: windows}]", "steps[0].when"),
+        ("steps: [{boot: disk, cwd: x}]", "steps[0].cwd"),
+        ("steps: [{boot: disk, script: x}]", "steps[0]"),
+        (
+            "steps: [{boot: disk, when_still: true}]",
+            "steps[0].when_still",
+        ),
+    ] {
+        assert_eq!(boot_issues(rest), [path], "{rest}");
+    }
+    assert_eq!(
+        issues_v2("[{boot: disk}]")
+            .iter()
+            .map(|i| i.0.as_str())
+            .collect::<Vec<_>>(),
+        ["steps[0].boot"]
+    );
 }

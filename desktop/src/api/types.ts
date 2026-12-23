@@ -11,6 +11,8 @@ export interface VersionServer {
   /** Seconds since the Unix epoch. */
   started_unix: number;
   data_dir?: string | null;
+  /** Running VMs, builds, runs, snapshots, clones and imports; since 1.41. */
+  active?: number;
 }
 
 /** `doctor` (CLI_JSON.md `DoctorReport`). */
@@ -178,6 +180,21 @@ export interface VmDetail {
   ssh_port?: number | null;
   last_error?: LastError | null;
   guest?: GuestView | null;
+  /** Newest first. */
+  snapshots: SnapshotView[];
+  /** The snapshot an interrupted return was going to: the VM can only go
+   * back again or be deleted. */
+  restoring?: string | null;
+}
+
+/** CLI_JSON.md `Snapshot`. */
+export interface SnapshotView {
+  id: string;
+  name: string;
+  /** `ready`, or `creating`/`deleting` for an unfinished one. */
+  state: string;
+  created_ms: number;
+  disk_size_bytes: number;
 }
 
 /** `vm.edit`'s `changes`: only the fields to change. */

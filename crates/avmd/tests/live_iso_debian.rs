@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use avm_domain::ClientKind;
 use avm_ipc::Client;
-use common::TestAvmd;
+use common::{BOOT_DISK_MESSAGE, TestAvmd, disk_boot_sector};
 use serde_json::{Value, json};
 
 fn env_path(name: &str) -> PathBuf {
@@ -286,4 +286,73 @@ fn debian_live(tag: &str, firmware: &str, loader: &str) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// `boot: disk` with a real live system: it puts a boot loader on the disk
+/// (a boot sector under BIOS, the ISO's own GRUB under UEFI), turns itself
+/// off, and the disk boots. A disk without one fails the same suite.
+fn restart_from_disk(tag: &str, firmware: &str, install: &str) {
+    let qemu = env_path("AVM_TEST_QEMU_DIR");
+    let iso = env_path("AVM_TEST_LIVE_ISO");
+    let avmd = TestAvmd::start(tag, Some(&qemu));
+    avmd.without_disk_floor();
+    let mut cli = avmd.client(ClientKind::Cli);
+    let created = cli
+        .call(
+            "template.create",
+            json!({"name": "live", "guest_os": "linux", "iso": iso, "firmware": firmware,
+                   "login_user": "user", "login_password": "live"}),
+        )
+        .unwrap();
+    wait_built(&mut cli, &created["id"]);
+    let suite = |install: &str| {
+        let script: String = install.lines().map(|l| format!("      {l}\n")).collect();
+        format!(
+            "schema: 3\nname: restart\ntargets: [{{template: live}}]\nsteps:\n  \
+             - name: install\n    script: |\n{script}  \
+             - name: restart\n    boot: disk\n  \
+             - name: up\n    serial: {BOOT_DISK_MESSAGE}\n    timeout_secs: 60\n"
+        )
+    };
+    let passes = run(&mut cli, &suite(install));
+    assert_eq!(passes["state"], "passed", "{passes:#}");
+    let artifacts = target_artifacts(&passes);
+    let console = std::fs::read(artifacts.join("console-live.log")).unwrap();
+    assert!(String::from_utf8_lossy(&console).contains("login:"));
+    assert!(artifacts.join("serial-live.log").is_file());
+    let fails = run(&mut cli, &suite("true"));
+    assert_eq!(fails["state"], "failed", "{fails:#}");
+    assert_eq!(steps(&fails)[1]["result"], "pass", "{fails:#}");
+    assert_eq!(steps(&fails)[2]["result"], "fail", "{fails:#}");
+}
+
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR and AVM_TEST_LIVE_ISO"]
+fn a_live_system_restarts_from_the_disk_under_bios() {
+    let sector: String = disk_boot_sector()
+        .iter()
+        .map(|b| format!("\\{b:03o}"))
+        .collect();
+    // Without `conv=fsync`: a forced power-off must not lose the write.
+    restart_from_disk(
+        "lrb",
+        "bios",
+        &format!("printf '{sector}' | sudo dd of=/dev/vda bs=512 conv=notrunc"),
+    );
+}
+
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR and AVM_TEST_LIVE_ISO"]
+fn a_live_system_restarts_from_the_disk_under_uefi() {
+    // The ISO's EFI image is a FAT file system with GRUB: as the whole disk,
+    // the firmware starts it like a removable medium.
+    let install = format!(
+        "set -e
+sudo dd if=/run/live/medium/boot/grub/efi.img of=/dev/vda bs=1M conv=notrunc
+sudo mount /dev/vda /mnt
+printf 'serial --unit=0 --speed=115200\\nterminal_output serial\\necho \"{BOOT_DISK_MESSAGE}\"\\nsleep 600\\n' |
+  sudo tee /mnt/boot/grub/grub.cfg
+sudo umount /mnt"
+    );
+    restart_from_disk("lru", "uefi", &install);
 }

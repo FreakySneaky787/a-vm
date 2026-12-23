@@ -27,8 +27,15 @@ const POLL: Duration = Duration::from_millis(500);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Link {
-    Connected,
-    Disconnected { message: String },
+    Connected {
+        /// The version of an older `avmd` that still runs: new functions
+        /// fail until it ends ([`Client::older_avmd`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        older_avmd: Option<String>,
+    },
+    Disconnected {
+        message: String,
+    },
 }
 
 /// Where the pump reports to: the Tauri window in the application, a
@@ -69,7 +76,8 @@ pub fn pump(run_dir: RunDir, sink: impl EventSink, stop: Arc<AtomicBool>, timing
     while !stop.load(Ordering::SeqCst) {
         let lost = match subscribe(&run_dir) {
             Ok(mut client) => {
-                report(&mut last, Link::Connected);
+                let older_avmd = client.older_avmd().map(str::to_owned);
+                report(&mut last, Link::Connected { older_avmd });
                 listen(&mut client, &sink, &stop)
             }
             Err(e) => Some(e),
@@ -126,8 +134,15 @@ mod tests {
     #[test]
     fn link_serializes_for_the_window() {
         assert_eq!(
-            serde_json::to_value(Link::Connected).unwrap(),
+            serde_json::to_value(Link::Connected { older_avmd: None }).unwrap(),
             serde_json::json!({"state": "connected"})
+        );
+        assert_eq!(
+            serde_json::to_value(Link::Connected {
+                older_avmd: Some("0.1.0-alpha.1".into())
+            })
+            .unwrap(),
+            serde_json::json!({"state": "connected", "older_avmd": "0.1.0-alpha.1"})
         );
         assert_eq!(
             serde_json::to_value(Link::Disconnected {

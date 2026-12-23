@@ -221,10 +221,12 @@ fn serial_download(
         run_script(session, script, started, timeout, max_stdout, keep_going)?;
     match code {
         0 => {}
-        PACK_MISSING if !stderr.is_empty() => return Err(ControllerError::Failed(stderr)),
+        PACK_MISSING if !stderr.is_empty() => {
+            return Err(ControllerError::Failed(format!("in the guest: {stderr}")));
+        }
         PACK_TOO_LARGE if !stderr.is_empty() => {
             return Err(ControllerError::Failed(format!(
-                "{stderr}, the most that goes over the serial console"
+                "in the guest: {stderr}, the most that goes over the serial console"
             )));
         }
         code => return Err(guest_failed(code, &stderr)),

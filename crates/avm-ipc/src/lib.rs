@@ -19,6 +19,7 @@ pub mod framing;
 #[cfg(windows)]
 mod inherit;
 pub mod protocol;
+pub mod report;
 pub mod rundir;
 pub mod server;
 pub mod token;
@@ -26,6 +27,7 @@ pub mod transport;
 
 pub use client::{
     Client, ClientError, ClientIdentity, StartOptions, call_timeout, connect_or_start,
+    release_order,
 };
 pub use protocol::{
     AgentInfo, HandshakeParams, HandshakeResult, Notification, Request, Response, RpcError,

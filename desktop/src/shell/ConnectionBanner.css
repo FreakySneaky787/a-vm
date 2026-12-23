@@ -8,4 +8,6 @@
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-failure);
 }
+.banner.notice { border-bottom-color: var(--color-accent); }
+.notice-buttons { display: flex; flex-shrink: 0; gap: var(--space-3); }
 .banner-message { color: var(--color-muted); overflow-wrap: anywhere; }

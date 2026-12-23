@@ -108,9 +108,8 @@ impl Command {
             Command::SerialLine(r) => {
                 let _ = r.send(None);
             }
-            Command::Boots(r) => {
-                let _ = r.send(0);
-            }
+            // No answer: any number would read as a reboot.
+            Command::Boots(_) => {}
         }
     }
 }
@@ -649,6 +648,8 @@ impl Run {
             )));
         }
         self.relaunches.push(now);
+        // A live ISO's readiness reads the log of the current boot only.
+        self.request.append_serial = self.request.config.live_iso.is_none();
         match self.backend.launch(&self.request) {
             Ok(machine) => {
                 self.machine = machine;

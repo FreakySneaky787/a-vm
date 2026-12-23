@@ -8,7 +8,11 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Expect, OutputExpect, SCHEMA_VERSION, Step, Suite, Target};
+use crate::model::{Expect, OutputExpect, Step, Suite, Target};
+
+/// The lowest schema with the steps a starter uses, so that older A-VMs read
+/// it, too.
+const STARTER_SCHEMA: u32 = 2;
 
 /// How long the live system gets to finish booting.
 const BOOT_TIMEOUT_SECS: u32 = 300;
@@ -68,7 +72,7 @@ pub fn starter(template: &str, login: bool, ready_text: Option<&str>) -> Suite {
         ..Step::default()
     });
     Suite {
-        schema: SCHEMA_VERSION,
+        schema: STARTER_SCHEMA,
         name: template.to_owned(),
         description: Some(format!("First checks of the ISO template {template}")),
         project: None,
@@ -118,6 +122,7 @@ mod tests {
             starter("a.b_c-1", false, Some("it's \"ready\": #1")),
             starter("live", false, None),
         ] {
+            assert_eq!(suite.schema, 2, "0.1.0-alpha.1 must read it");
             assert_eq!(check(&suite), []);
             assert_eq!(check_targets(&suite, |_| Ok(Family::Linux)), []);
             let yaml = to_yaml(&suite);

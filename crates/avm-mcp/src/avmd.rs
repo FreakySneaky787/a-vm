@@ -16,9 +16,18 @@ pub struct AvmdError {
     pub message: String,
 }
 
-/// A call to make on a second connection while a streaming call waits,
-/// e.g. `guest.cancel` for the running command.
-pub type SideCall = (String, Value);
+/// What a tool wants after a notification of a streaming call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    /// Go on waiting.
+    Wait,
+    /// Make this call on a second connection meanwhile, e.g. `guest.cancel`
+    /// for the running command. Its result is not reported.
+    Call(String, Value),
+    /// Stop waiting and close the connection. For methods that say so, that
+    /// cancels them (`vm.clone`).
+    Stop,
+}
 
 /// Calls into `avmd`.
 pub trait Avmd {
@@ -34,15 +43,15 @@ pub trait Avmd {
 
     /// Calls a method that sends notifications before its result
     /// (`guest.exec` with `stream`, transfers). Each notification goes to
-    /// `on_notification`, which may return a [`SideCall`] to make at once
-    /// on a second connection; its result is not reported. By default a plain call, for fakes.
+    /// `on_notification`, which says what to do next. By default a plain
+    /// call, for fakes.
     fn call_streaming(
         &mut self,
         agent: Option<&AgentInfo>,
         method: &str,
         params: Value,
         timeout: Duration,
-        on_notification: &mut dyn FnMut(&str, &Value) -> Option<SideCall>,
+        on_notification: &mut dyn FnMut(&str, &Value) -> Next,
     ) -> Result<Value, AvmdError> {
         let _ = on_notification;
         self.call(agent, method, params, timeout)
@@ -78,6 +87,14 @@ impl AvmdLink {
     fn connect(&self, agent: Option<&AgentInfo>) -> Result<Client, ClientError> {
         connect(&self.run_dir, self.start.as_ref(), &self.project_dir, agent)
     }
+
+    /// An `avmd` that ended since the last call is no failure of this one:
+    /// it connects anew.
+    fn drop_dead_connection(&mut self) {
+        if !self.client.as_mut().is_some_and(Client::is_alive) {
+            self.client = None;
+        }
+    }
 }
 
 fn connect(
@@ -105,6 +122,7 @@ impl Avmd for AvmdLink {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, AvmdError> {
+        self.drop_dead_connection();
         let client = match &mut self.client {
             Some(client) => client,
             None => self.client.insert(self.connect(agent).map_err(describe)?),
@@ -123,21 +141,27 @@ impl Avmd for AvmdLink {
         method: &str,
         params: Value,
         timeout: Duration,
-        on_notification: &mut dyn FnMut(&str, &Value) -> Option<SideCall>,
+        on_notification: &mut dyn FnMut(&str, &Value) -> Next,
     ) -> Result<Value, AvmdError> {
+        self.drop_dead_connection();
         let mut client = match self.client.take() {
             Some(client) => client,
             None => self.connect(agent).map_err(describe)?,
         };
         let (run_dir, start, project_dir) = (&self.run_dir, self.start.as_ref(), &self.project_dir);
-        let result = client.call_streaming(method, params, timeout, &mut |n| {
-            if let Some((side, params)) = on_notification(&n.method, &n.params) {
-                let done = connect(run_dir, start, project_dir, agent)
-                    .and_then(|mut c| c.call(&side, params));
-                if let Err(e) = done {
-                    eprintln!("avm-mcp: {side}: {}", describe(e).message);
+        let result = client.call_streaming_while(method, params, timeout, &mut |n| {
+            match on_notification(&n.method, &n.params) {
+                Next::Wait => {}
+                Next::Call(side, params) => {
+                    let done = connect(run_dir, start, project_dir, agent)
+                        .and_then(|mut c| c.call(&side, params));
+                    if let Err(e) = done {
+                        eprintln!("avm-mcp: {side}: {}", describe(e).message);
+                    }
                 }
+                Next::Stop => return false,
             }
+            true
         });
         // A late answer would be taken for the next call's.
         if !matches!(&result, Err(ClientError::Io(_) | ClientError::Protocol(_))) {

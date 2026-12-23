@@ -6,13 +6,18 @@
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `ping` | – | `{"pong": true}` |
-//! | `version` | – | server version, protocol, pid |
+//! | `version` | – | server version, protocol, pid, `active`: running VMs, builds, runs, snapshots, clones, imports and other copies |
 //! | `vm.list` | `{all?}` | `[VmSummary]`; the disposable VMs of test runs (with `run_id`) only with `all` (protocol 1.15) |
 //! | `vm.show` | `{vm}` | `VmDetail` (`run_id` for the disposable VM of a test run, protocol 1.15), with `last_error` once a start failed, a run crashed or a readiness check failed, and for a VM with guest integration `guest` (`{profile, user, template?, readiness_check, readiness?: {ready, at_ms, took_ms, error?, hint?}}`, protocol 1.13) |
 //! | `vm.logs` | `VmLogsRequest` (`{vm, log?, lines?}`) | `VmLogs`: the end of each log file, cleaned of control characters |
 //! | `vm.create` | `CreateVm` (`{name, guest_os?, vcpus?, memory_mib?, firmware?, disk_size_bytes?, disk_bus?, cdrom?, display?}`) | `VmDetail`; `display` (`vga` or `none`, protocol 1.28) overrides the guest OS's default; `cdrom` (protocol 1.26) names a medium of the catalog that is attached and booted from, checked before anything is created; such a VM also gets a display (`vga`) |
 //! | `vm.edit` | `{vm, changes: VmChanges}` | `VmDetail` |
-//! | `vm.delete` | `{vm, keep_disks?}` | `VmDeleted` |
+//! | `vm.delete` | `{vm, keep_disks?}` | `VmDeleted`; the VM's snapshots go with it, and while it has any, `keep_disks` is refused |
+//! | `snapshot.list` | `{vm}` (protocol 1.39, ADR-0035) | `[SnapshotView]` (`{id, name, state, created_ms, disk_size_bytes}`), newest first; `state` is `ready`, or `creating`/`deleting` for an unfinished one, which can only be deleted. `vm.show` has them as `snapshots`, and `restoring` (a snapshot's name) while going back was interrupted |
+//! | `snapshot.create` | `{vm, name}` | `VmDetail`: saves the disk, the firmware variables and the TPM state of a VM that is off |
+//! | `snapshot.restore` | `{vm, snapshot, snapshot_first?}` | `VmDetail`: goes back; everything since that snapshot is lost unless `snapshot_first` saves it as `before-going-back` |
+//! | `snapshot.delete` | `{vm, snapshot}` | `VmDetail` |
+//! | `vm.clone` | `{vm, name}` (protocol 1.39, ADR-0035) | `VmDetail` of the copy, which is independent and has no snapshots; sends `vm.clone_progress` (`{percent}`). A caller that disconnects cancels it, and nothing is left behind |
 //! | `disk.list` | – | `[DiskView]` |
 //! | `disk.show` | `{disk}` | `DiskView` |
 //! | `disk.create` | `CreateDisk` | `DiskView` |
@@ -72,6 +77,7 @@
 //! | `test.show` | `{run}` | `RunView` |
 //! | `test.report` | `{run, limit_bytes?}` (default 1 000 000, at least 1024) | `{id, format: "markdown", text}`: a Markdown report of an ended run with the last lines of failed steps' logs, for people and CI job summaries (protocol 1.25, ADR-0030). `test.run` also takes `targets` (names) since 1.25: only those targets of the suite run; an unknown name is refused. Since 1.38 it takes `templates` (`{<template named in the suite>: <template to use>}`); a name no target uses is refused |
 //! | `mcp.status` | – | `McpStatus` (`{enabled, allowed_dirs, project_dir?}`; protocol 1.23; `allowed_dirs` and the calling agent's `project_dir` since 1.24) |
+//! | `support.report` | `{vm? | template?, guest_output?}` (protocol 1.40, ADR-0036) | `{text}`: what a bug report needs, without names and secrets; at most 59,000 characters. Not audited; MCP callers get `NOT_ALLOWED` |
 //! | `mcp.enable` | – | `McpStatus`; user-only: MCP callers get `NOT_ALLOWED` (ADR-0027) |
 //! | `mcp.disable` | – | `McpStatus`; user-only |
 //! | `mcp.allow` | `{dir}` (absolute) | `McpStatus`; user-only; agents may use the directory and everything below it (protocol 1.24) |
@@ -99,13 +105,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use avm_controller::{
-    AddMedia, AttachMedia, AuditQuery, Caller, Controller, ControllerError, CreateDisk,
-    CreateTemplate, CreateVm, CreateVmFromTemplate, DetectProject, ExecEvent, GuestDownload,
-    GuestExec, GuestSetPassword, GuestUpload, ImportVm, RunEvent, RunSuite, ShutdownVm,
-    StarterSuite, TransferProgress, ValidateSuite, VmChanges, VmLogsRequest,
+    AddMedia, AttachMedia, AuditQuery, Caller, CloneVm, Controller, ControllerError, CreateDisk,
+    CreateSnapshot, CreateTemplate, CreateVm, CreateVmFromTemplate, DetectProject, ExecEvent,
+    GuestDownload, GuestExec, GuestSetPassword, GuestUpload, ImportVm, ReportHost, ReportRequest,
+    RestoreSnapshot, RunEvent, RunSuite, ShutdownVm, SnapshotRef, StarterSuite, TransferProgress,
+    ValidateSuite, VmChanges, VmLogsRequest,
 };
 use avm_domain::{ClientKind, DiskBus};
 use avm_ipc::protocol::{RpcError, codes, protocol_version};
@@ -113,6 +120,10 @@ use avm_ipc::{Handler, Notifier, Session};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+/// How often `vm.clone` reports its progress, and notices that the client
+/// has gone.
+const CLONE_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// Name of the VM state notification.
 pub const STATE_CHANGED: &str = "vm.state_changed";
@@ -214,6 +225,8 @@ pub(crate) struct AvmdHandler {
     pub pid: u32,
     pub started: SystemTime,
     pub controller: Arc<Controller>,
+    /// Where `avmd.log` is, for `support.report`.
+    pub run_dir: avm_ipc::rundir::RunDir,
     /// Connections with an event forwarder.
     pub subscribed: std::sync::Arc<Mutex<HashSet<u64>>>,
     /// The pinned noVNC release for console sessions.
@@ -306,7 +319,7 @@ impl AvmdHandler {
                 embed_origin,
                 move |end| {
                     crate::log(&format!(
-                        "console session of VM {name} ended after {:.1} s: {} \
+                        "console session of VM {name:?} ended after {:.1} s: {} \
                          (viewer connected: {}, {} bytes to the guest, {} to the viewer)",
                         end.duration.as_secs_f64(),
                         end.reason,
@@ -623,6 +636,11 @@ impl Handler for AvmdHandler {
                     "pid": self.pid,
                     "started_unix": self.started.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
                     "data_dir": ctl.layout().root(),
+                    // What keeps avmd from ending (`serve` in lib.rs).
+                    "active": ctl.active_vms()
+                        + ctl.active_builds()
+                        + ctl.active_runs()
+                        + ctl.active_operations(),
                 }))
             }
             "vm.list" => reply(ctl.list_vms(params::<ListVms>(p)?.all)),
@@ -636,6 +654,28 @@ impl Handler for AvmdHandler {
             "vm.delete" => {
                 let p: DeleteVm = params(p)?;
                 reply(ctl.delete_vm(client, &p.vm, p.keep_disks))
+            }
+            "snapshot.list" => reply(ctl.list_snapshots(&params::<VmRef>(p)?.vm)),
+            "snapshot.create" => reply(ctl.create_snapshot(client, &params::<CreateSnapshot>(p)?)),
+            "snapshot.restore" => {
+                reply(ctl.restore_snapshot(client, &params::<RestoreSnapshot>(p)?))
+            }
+            "snapshot.delete" => reply(ctl.delete_snapshot(client, &params::<SnapshotRef>(p)?)),
+            "vm.clone" => {
+                let mut sent: Option<Instant> = None;
+                reply(
+                    ctl.clone_vm(client, &params::<CloneVm>(p)?, &mut |percent| {
+                        // The last one asks whether the client is still there.
+                        let last = percent >= 100.0;
+                        if !last && sent.is_some_and(|t| t.elapsed() < CLONE_PROGRESS_EVERY) {
+                            return true;
+                        }
+                        sent = Some(Instant::now());
+                        notifier
+                            .notify("vm.clone_progress", json!({ "percent": percent }))
+                            .is_ok()
+                    }),
+                )
             }
             "disk.list" => {
                 params::<NoParams>(p)?;
@@ -699,6 +739,24 @@ impl Handler for AvmdHandler {
             "doctor" => {
                 params::<NoParams>(p)?;
                 reply(ctl.doctor())
+            }
+            "support.report" => {
+                let request = params::<ReportRequest>(p)?;
+                let host = ReportHost {
+                    facts: vec![format!(
+                        "avmd {}, protocol {}, running for {} min",
+                        env!("CARGO_PKG_VERSION"),
+                        protocol_version(),
+                        self.started.elapsed().map_or(0, |d| d.as_secs() / 60)
+                    )]
+                    .into_iter()
+                    .chain(avm_ipc::report::host_facts())
+                    .collect(),
+                    log: avm_ipc::report::log_lines(&self.run_dir),
+                    crash: avm_ipc::report::crash_lines(&self.run_dir),
+                    redactor: avm_ipc::report::redactor(),
+                };
+                reply(ctl.problem_report(client, &request, host))
             }
             "console.open" => {
                 let p: ConsoleOpen = params(p)?;

@@ -55,6 +55,11 @@ Fields that are not optional are always present. Enumerations list their values 
 | `avm vm detach-media` | `Vm` |
 | `avm vm edit` | `Vm` |
 | `avm vm delete` | `VmDeleted` |
+| `avm vm snapshot list` | `[Snapshot]`, newest first |
+| `avm vm snapshot create` | `Vm` |
+| `avm vm snapshot restore` | `Vm` |
+| `avm vm snapshot delete` | `Vm` |
+| `avm vm clone` | `Vm`: the copy |
 | `avm vm start` | `Vm`, once it runs |
 | `avm vm exec` | `ExecResult` (with `--json` the output is not streamed; it is in the result as base64) |
 | `avm vm cp` | `TransferResult` |
@@ -99,6 +104,7 @@ Fields that are not optional are always present. Enumerations list their values 
 | `avm settings set` | `Setting` |
 | `avm settings reset` | `Setting` |
 | `avm storage` | `StorageUsage` |
+| `avm report` | `Report` |
 | `avm mcp status` | `McpStatus` |
 | `avm mcp enable` | `McpStatus` |
 | `avm mcp disable` | `McpStatus` |
@@ -152,6 +158,7 @@ On stderr, as the last line, when a command fails.
 | `pid` | `integer` | |
 | `started_unix` | `integer` | seconds since the Unix epoch |
 | `data_dir` | `string?` | |
+| `active` | `integer?` | running VMs, template builds, test runs, snapshots, clones, imports, copies of media and runtime installs; `avmd` ends by itself only at 0 |
 
 ### `Ping`
 
@@ -174,6 +181,16 @@ On stderr, as the last line, when a command fails.
 | `status` | `string` | `ok`, `warn`, `error` or `skipped` |
 | `summary` | `string` | |
 | `hint` | `string?` | what to do about it |
+
+### `Report`
+
+A problem report: text to read and to attach to a bug report. The command succeeds without `avmd`, too; `complete` is then `false`.
+
+| Field | Type | Description |
+|---|---|---|
+| `complete` | `boolean` | `avmd` made the report; `false`: it gave no answer, and the text has the reason |
+| `text` | `string?` | the report; absent with `--out` |
+| `file` | `string?` | the file it was written to, with `--out` |
 
 ### `Console`
 
@@ -248,6 +265,18 @@ One line of `avm events`.
 | `last_error` | `LastError?` | the last failed start, crash or readiness check |
 | `guest` | `GuestView?` | for VMs with guest integration (from a template) |
 | `live_iso` | `LiveIsoView?` | for VMs from an ISO template, which boot its ISO as it is |
+| `snapshots` | `[Snapshot]` | newest first |
+| `restoring` | `string?` | the snapshot the VM was going back to when that was interrupted; until it goes back again, it cannot start |
+
+### `Snapshot`
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | |
+| `name` | `string` | unique within the VM |
+| `state` | `string` | `ready`, or `creating` or `deleting` for an unfinished one, which can only be deleted |
+| `created_ms` | `integer` | |
+| `disk_size_bytes` | `integer` | the disk's size then; going back restores it |
 
 ### `VmConfig`
 

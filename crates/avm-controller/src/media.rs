@@ -213,6 +213,7 @@ impl Controller {
     /// Adds an ISO image to the catalog: referenced in place, or copied into
     /// the data directory with `copy`.
     pub fn add_media(&self, client: &Caller, req: &AddMedia) -> Result<MediaView> {
+        let _copying = self.live.copying();
         let prepared = self
             .host_path(client, &req.path, "the image")
             .and_then(|path| {
@@ -353,14 +354,11 @@ impl Controller {
             let media = found?;
             let users = users_of(store, &media.path)?;
             if !users.is_empty() {
-                let names: Vec<String> = users
-                    .iter()
-                    .map(|vm| format!("{:?}", vm.config.name))
-                    .collect();
+                let names: Vec<String> = users.iter().map(|vm| vm.config.name.clone()).collect();
                 return Err(ControllerError::Conflict(format!(
                     "medium {:?} is attached to VM {}; detach it first",
                     media.name,
-                    names.join(", ")
+                    crate::quoted(&names)
                 )));
             }
             store.delete_media(&media.id)?;
@@ -424,7 +422,7 @@ impl Controller {
         let target = vm.as_ref().ok().and_then(|vm| vm_target(&vm.id));
         self.audited(&mut store, client, "vm.attach_media", target, |store| {
             let vm = vm?;
-            crate::ensure_free(store, &vm, crate::Actor::Client)?;
+            self.live.ensure_free(store, &vm, crate::Actor::Client)?;
             ensure_inactive(&vm, "changing its media")?;
             let media = Self::find_media(store, &req.media)?;
             if !media.path.is_file() {
@@ -466,7 +464,7 @@ impl Controller {
         let target = vm.as_ref().ok().and_then(|vm| vm_target(&vm.id));
         self.audited(&mut store, client, "vm.detach_media", target, |store| {
             let vm = vm?;
-            crate::ensure_free(store, &vm, crate::Actor::Client)?;
+            self.live.ensure_free(store, &vm, crate::Actor::Client)?;
             ensure_inactive(&vm, "changing its media")?;
             // A path the catalog no longer knows can still be detached by
             // giving it verbatim.

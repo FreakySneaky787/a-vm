@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha512};
 
-use crate::process::run_probe;
+use crate::process::{ToolEnd, run_probe, run_tool};
 use crate::runtime::QemuRuntime;
 
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -233,9 +233,130 @@ pub fn convert_to_qcow2(
     }
     Ok(())
 }
+
+/// The error of a copy that was cancelled.
+pub const COPY_CANCELLED: &str = "the copy was cancelled";
+
+/// The percentage in a piece of `qemu-img -p` output, e.g.
+/// `    (12.34/100%)\r`; the last one if there are several.
+pub fn parse_progress(text: &str) -> Option<f64> {
+    let (before, _) = text.rsplit_once("/100%)")?;
+    before.rsplit_once('(')?.1.trim().parse().ok()
+}
+
+/// Copies the current state of the qcow2 image `source` into the new qcow2
+/// image `target`, without its snapshots: standalone, or with `base` (its
+/// own qcow2 backing image) as an overlay that holds only the differences.
+/// `progress` gets the percentage and ends the copy when it returns `false`.
+/// Leaves no `target` behind on error.
+pub fn copy_qcow2(
+    runtime: &QemuRuntime,
+    source: &Path,
+    base: Option<&Path>,
+    target: &Path,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<(), String> {
+    if target.exists() {
+        return Err(format!("target already exists: {}", target.display()));
+    }
+    let mut args = vec!["convert", "-p", "-f", "qcow2", "-O", "qcow2"];
+    if let Some(base) = base {
+        if !base.is_absolute() {
+            return Err(format!("base path must be absolute: {}", base.display()));
+        }
+        args.extend(["-B", utf8_path(base)?, "-F", "qcow2"]);
+    }
+    args.extend([utf8_path(source)?, utf8_path(target)?]);
+    let mut percent = 0.0;
+    let end = run_tool(&runtime.img, &args, CONVERT_TIMEOUT, &mut |text| {
+        percent = parse_progress(text).unwrap_or(percent);
+        progress(percent)
+    });
+    // `convert` does not flush its target, and the caller deletes or records
+    // things in reliance on it.
+    let synced = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(target)
+            .and_then(|f| f.sync_all())
+    };
+    let why = match end {
+        Ok(ToolEnd::Succeeded) => match synced() {
+            Ok(()) => return Ok(()),
+            Err(e) => format!("cannot write {} to the disk: {e}", target.display()),
+        },
+        Ok(ToolEnd::Failed(e)) => format!("qemu-img convert failed: {e}"),
+        Ok(ToolEnd::Cancelled) => COPY_CANCELLED.to_owned(),
+        Err(e) => e,
+    };
+    let _ = std::fs::remove_file(target);
+    Err(why)
+}
+
+/// The names of the snapshots inside the qcow2 image at `path`.
+pub fn snapshot_tags(runtime: &QemuRuntime, path: &Path) -> Result<Vec<String>, String> {
+    let out = run_probe(
+        &runtime.img,
+        &["info", "--output=json", "-f", "qcow2", utf8_path(path)?],
+        OVERLAY_TIMEOUT,
+    )?;
+    if !out.success {
+        return Err(format!("qemu-img info failed: {}", out.stderr.trim()));
+    }
+    let info: serde_json::Value = serde_json::from_str(&out.stdout)
+        .map_err(|e| format!("qemu-img info printed invalid JSON: {e}"))?;
+    Ok(info["snapshots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["name"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// What to do with a snapshot inside a qcow2 image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotAction {
+    Create,
+    /// Makes the image's current state that of the snapshot, its virtual
+    /// size included.
+    Apply,
+    Delete,
+}
+
+/// Creates, applies or deletes the snapshot `tag` inside the qcow2 image at
+/// `path`, which must not be in use. Rewriting the reference counts of a
+/// large image takes time, and ending `qemu-img` in the middle can damage
+/// it, so the limit only catches one that hangs.
+pub fn change_snapshot(
+    runtime: &QemuRuntime,
+    path: &Path,
+    action: SnapshotAction,
+    tag: &str,
+) -> Result<(), String> {
+    let flag = match action {
+        SnapshotAction::Create => "-c",
+        SnapshotAction::Apply => "-a",
+        SnapshotAction::Delete => "-d",
+    };
+    let args = ["snapshot", "-q", flag, tag, utf8_path(path)?];
+    match run_tool(&runtime.img, &args, CONVERT_TIMEOUT, &mut |_| true)? {
+        ToolEnd::Succeeded => Ok(()),
+        ToolEnd::Failed(e) => Err(format!("qemu-img snapshot failed: {e}")),
+        ToolEnd::Cancelled => Err("qemu-img snapshot was ended".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_progress() {
+        assert_eq!(parse_progress("    (12.34/100%)\r"), Some(12.34));
+        assert_eq!(parse_progress("(1.00/100%)\r    (2.50/100%)\r"), Some(2.5));
+        assert_eq!(parse_progress("    (12.3"), None);
+        assert_eq!(parse_progress(""), None);
+    }
 
     #[test]
     fn parses_image_info() {

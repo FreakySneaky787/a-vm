@@ -7,6 +7,7 @@
 
 mod guest;
 mod host;
+mod snapshots;
 mod templates;
 mod tests_tools;
 mod vms;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use avm_ipc::AgentInfo;
 use serde_json::{Map, Value, json};
 
-use crate::avmd::{Avmd, AvmdError, SideCall};
+use crate::avmd::{Avmd, AvmdError, Next};
 use crate::server::Session;
 
 /// What a tool needs while it runs.
@@ -76,7 +77,7 @@ impl Ctx<'_> {
         method: &str,
         params: Value,
         timeout: Duration,
-        on_notification: &mut dyn FnMut(&mut Notes<'_>, &str, &Value) -> Option<SideCall>,
+        on_notification: &mut dyn FnMut(&mut Notes<'_>, &str, &Value) -> Next,
     ) -> Result<Value, ToolError> {
         let mut notes = Notes {
             request: &self.request,
@@ -251,6 +252,11 @@ static TOOLS: &[Tool] = &[
     vms::WAIT_READY,
     vms::SET_PASSWORD,
     vms::DELETE,
+    snapshots::LIST,
+    snapshots::CREATE,
+    snapshots::RESTORE,
+    snapshots::DELETE,
+    snapshots::CLONE,
     guest::EXEC,
     guest::UPLOAD,
     guest::DOWNLOAD,

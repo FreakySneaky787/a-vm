@@ -42,7 +42,7 @@ pub fn json_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SCHEMA_ID,
-        "title": "A-VM test suite, schemas 1 and 2",
+        "title": "A-VM test suite, schemas 1 to 3",
         "description": "The shape of an A-VM test suite. `avm test validate` \
             also checks what a schema cannot: that each target names a ready template \
             whose guest family fits the steps' `when` and `shell`, that `matches` \
@@ -133,7 +133,8 @@ pub fn json_schema() -> Value {
                     {"required": ["serial"]},
                     {"required": ["serial_matches"]},
                     {"required": ["screenshot"]},
-                    {"required": ["keys"]}
+                    {"required": ["keys"]},
+                    {"required": ["boot"]}
                 ],
                 "properties": {
                     "name": label,
@@ -153,6 +154,7 @@ pub fn json_schema() -> Value {
                         "items": {"type": "string", "pattern": "^[a-z0-9_]+(-[a-z0-9_]+)*$", "maxLength": 40}
                     },
                     "when_still": {"type": "boolean"},
+                    "boot": {"enum": ["disk"]},
                     "cwd": guest_path.clone(),
                     "env": env,
                     "timeout_secs": timeout,
@@ -243,7 +245,7 @@ preserve_on_failure: true
         for yaml in [
             format!("{base}steps: [{{run: [x]}}]\ncolour: red\n"),
             format!("{base}steps: [{{run: [x], retries: 3}}]\n"),
-            "schema: 3\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n".into(),
+            "schema: 4\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n".into(),
             "schema: 1\nname: ''\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n".into(),
             "schema: 1\nname: t\ntargets: []\nsteps: [{run: [x]}]\n".into(),
             "schema: 1\nname: t\nsteps: [{run: [x]}]\n".into(),
@@ -302,10 +304,26 @@ steps:
     }
 
     #[test]
+    fn the_exported_schema_accepts_a_boot_step() {
+        let suite = |boot: &str| {
+            as_json(&format!(
+                "schema: 3\nname: i\ntargets: [{{template: iso}}]\nsteps: [{boot}, {{serial: up}}]\n"
+            ))
+        };
+        assert!(validator().is_valid(&suite("{boot: disk, timeout_secs: 300}")));
+        for bad in ["{boot: cdrom}", "{boot: disk, keys: [ret]}"] {
+            assert!(!validator().is_valid(&suite(bad)), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_schema_names_its_version_and_limits() {
         let s = json_schema();
         assert_eq!(s["$id"], SCHEMA_ID);
-        assert_eq!(s["properties"]["schema"]["enum"], serde_json::json!([1, 2]));
+        assert_eq!(
+            s["properties"]["schema"]["enum"],
+            serde_json::json!([1, 2, 3])
+        );
         assert_eq!(s["properties"]["targets"]["maxItems"], MAX_TARGETS);
         assert!(
             s["description"]

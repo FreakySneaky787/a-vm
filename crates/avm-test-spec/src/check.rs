@@ -153,6 +153,8 @@ pub fn check(suite: &Suite) -> Vec<SpecIssue> {
         }
     }
 
+    check_boot(&mut out, suite);
+
     if suite.artifacts.len() > MAX_ARTIFACTS {
         out.add("artifacts", format!("at most {MAX_ARTIFACTS} artifacts"));
     }
@@ -163,6 +165,50 @@ pub fn check(suite: &Suite) -> Vec<SpecIssue> {
         check_timeout(&mut out, "timeout_secs", t);
     }
     out.0
+}
+
+/// Where a `boot` step may stand: once, among the tests, and followed only
+/// by steps that need no login, since the live system is gone after it.
+fn check_boot(out: &mut Issues, suite: &Suite) {
+    for (i, step) in suite.setup.iter().enumerate() {
+        if step.boot.is_some() {
+            out.add(
+                format!("setup[{i}].boot"),
+                "belongs in `steps`, not in `setup`",
+            );
+        }
+    }
+    let Some(first) = suite.steps.iter().position(|s| s.boot.is_some()) else {
+        return;
+    };
+    if suite.steps[first].when == Some(Family::Windows) {
+        // It would be left out, and the steps after it would check the ISO.
+        out.add(
+            format!("steps[{first}].when"),
+            "ISO targets are Linux guests; the step would never run",
+        );
+    }
+    for (i, step) in suite.steps.iter().enumerate().skip(first + 1) {
+        if step.boot.is_some() {
+            out.add(
+                format!("steps[{i}].boot"),
+                "a suite restarts from the disk at most once",
+            );
+        } else if step.run.is_some() || step.script.is_some() {
+            out.add(
+                format!("steps[{i}]"),
+                "after `boot: disk` the live system and its login are gone; only `serial`, \
+                 `serial_matches`, `screenshot` and `keys` steps work",
+            );
+        }
+    }
+    if !suite.artifacts.is_empty() {
+        out.add(
+            "artifacts",
+            "are fetched after the last step, when `boot: disk` has ended the live system; \
+             print such files in a step before it",
+        );
+    }
 }
 
 fn check_label(out: &mut Issues, path: &str, value: &str) {
@@ -211,8 +257,12 @@ fn check_env(out: &mut Issues, path: &str, env: &BTreeMap<String, EnvValue>) {
 /// The most keys one step presses.
 pub const MAX_KEYS: usize = 64;
 
-/// Checks a `serial`, `serial_matches`, `screenshot` or `keys` step; these
-/// take none of the command fields.
+/// The shortest `timeout_secs` of a `boot` step: turning the live system
+/// off alone may take 60 s.
+pub const MIN_BOOT_TIMEOUT_SECS: u32 = 120;
+
+/// Checks a `serial`, `serial_matches`, `screenshot`, `keys` or `boot` step;
+/// these take none of the command fields.
 fn check_guest_free_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
     let fields = [
         ("serial", step.serial.is_some()),
@@ -230,6 +280,29 @@ fn check_guest_free_step(out: &mut Issues, path: &str, step: &Step, schema: u32)
             }
         }
     }
+    if step.boot.is_some() {
+        if schema < 3 {
+            out.add(
+                format!("{path}.boot"),
+                "needs schema: 3 (set `schema: 3` at the top of the suite)",
+            );
+        }
+        if step.continue_on_failure {
+            out.add(
+                format!("{path}.continue_on_failure"),
+                "nothing after `boot` can work when it fails",
+            );
+        }
+        if step.timeout_secs.is_some_and(|t| t < MIN_BOOT_TIMEOUT_SECS) {
+            out.add(
+                format!("{path}.timeout_secs"),
+                format!(
+                    "a `boot` step needs at least {MIN_BOOT_TIMEOUT_SECS} s: turning the live \
+                     system off alone may take 60 s"
+                ),
+            );
+        }
+    }
     for (field, set) in [
         ("shell", step.shell.is_some()),
         ("cwd", step.cwd.is_some()),
@@ -239,8 +312,8 @@ fn check_guest_free_step(out: &mut Issues, path: &str, step: &Step, schema: u32)
         if set {
             out.add(
                 format!("{path}.{field}"),
-                "only `run` and `script` steps take it; serial, screenshot and keys steps \
-                 pass or fail by themselves",
+                "only `run` and `script` steps take it; serial, screenshot, keys and \
+                 boot steps pass or fail by themselves",
             );
         }
     }
@@ -307,6 +380,7 @@ fn check_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
         step.serial_matches.is_some(),
         step.screenshot.is_some(),
         step.keys.is_some(),
+        step.boot.is_some(),
     ]
     .into_iter()
     .filter(|b| *b)
@@ -317,7 +391,7 @@ fn check_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
             out.add(
                 path,
                 "has more than one of `run`, `script`, `serial`, `serial_matches`, \
-                 `screenshot` and `keys`; use one",
+                 `screenshot`, `keys` and `boot`; use one",
             );
         }
         check_guest_free_step(out, path, step, schema);
@@ -332,7 +406,7 @@ fn check_step(out: &mut Issues, path: &str, step: &Step, schema: u32) {
         (None, None) => out.add(
             path,
             "needs `run` (program and arguments) or `script`; schema 2 also has `serial`, \
-             `serial_matches`, `screenshot` and `keys`",
+             `serial_matches`, `screenshot` and `keys`, schema 3 `boot`",
         ),
         (Some(words), None) => {
             if step.shell.is_some() {

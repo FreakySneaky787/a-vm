@@ -87,14 +87,21 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "runtime.verify",
     "runtime.select",
     "runtime.rollback",
+    // Snapshots of a VM (`vm.show` lists them).
+    "snapshot.create",
+    "snapshot.restore",
+    "snapshot.delete",
     // Guest passwords: the wizard and "Set password…".
     "guest.set_password",
+    // The problem report.
+    "support.report",
 ];
 
 /// The methods whose notifications the window follows (`PHASE5_PLAN.md`
 /// D2), each on a connection of its own: `test.watch` streams a run's
-/// events until it ends.
-pub const STREAM_METHODS: &[&str] = &["test.watch", "runtime.install"];
+/// events until it ends. Closing the connection cancels `runtime.install`
+/// and `vm.clone`.
+pub const STREAM_METHODS: &[&str] = &["test.watch", "runtime.install", "vm.clone"];
 
 /// How long a stream may be quiet: a step can run for hours without
 /// output (a run's timeout is at most 24 h).
@@ -123,8 +130,13 @@ pub const LONG_METHODS: &[&str] = &[
     "runtime.rollback",
     // Walks the whole data directory, which can take seconds.
     "storage.usage",
+    // `qemu-img` again, and a large disk takes it longer.
+    "snapshot.create",
+    "snapshot.restore",
+    "snapshot.delete",
     // Waits for a just-started guest first (`wait_secs`).
     "guest.set_password",
+    "support.report",
 ];
 
 /// How long a new `avmd` may take to accept connections (as `avm`).
@@ -245,7 +257,7 @@ impl Bridge {
         // A poisoned lock only means an earlier call panicked; the cached
         // connection is dropped below if it was the cause.
         let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
+        if !slot.as_mut().is_some_and(Client::is_alive) {
             *slot = Some(self.connect(start)?);
         }
         let client = slot.as_mut().expect("connected above");
@@ -288,6 +300,17 @@ impl Bridge {
                 true
             })
             .map_err(Into::into)
+    }
+
+    /// A new connection to an `avmd` that is started on `data_dir` if none
+    /// is running: the one the user has worked with may not be where this
+    /// window's environment points.
+    pub(crate) fn connect_on(&self, data_dir: Option<&str>) -> Result<Client, BridgeError> {
+        let mut start = self.start.clone();
+        if let Some(dir) = data_dir {
+            start.args.extend(["--data-dir".into(), dir.into()]);
+        }
+        Ok(connect_or_start(&self.run_dir, ClientKind::Desktop, &start)?.0)
     }
 
     /// A new connection; with `start`, `avmd` is started if it is not
@@ -368,6 +391,7 @@ mod tests {
             "runtime.select",
             "runtime.rollback",
             "guest.set_password",
+            "support.report",
         ] {
             assert!(is_allowed(m), "{m}");
         }

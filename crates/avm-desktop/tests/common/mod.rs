@@ -120,7 +120,7 @@ impl FakeAvmd {
         let shared = queued.clone();
         std::thread::spawn(move || {
             let identity = ServerIdentity {
-                server_version: "0.0.1".into(),
+                server_version: env!("CARGO_PKG_VERSION").into(),
                 pid,
             };
             for id in 1.. {

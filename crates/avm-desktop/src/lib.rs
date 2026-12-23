@@ -10,4 +10,7 @@ pub mod bridge;
 pub mod console;
 pub mod events;
 pub mod folders;
+pub mod older;
+pub mod report;
 pub mod suites;
+mod updates;

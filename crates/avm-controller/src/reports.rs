@@ -46,6 +46,14 @@ fn log_path(dir: &Path, target_dir: &str, step: u32, name: &str, stream: &str) -
     dir.join(&rel).is_file().then_some(rel)
 }
 
+/// The version of the `avmd` that wrote the run's report when it ended. The
+/// records do not have it, and after an upgrade it is not this one's.
+fn version_at_the_end(dir: &Path) -> Option<String> {
+    let saved = std::fs::read(dir.join(REPORT_JSON)).ok()?;
+    let saved: serde_json::Value = serde_json::from_slice(&saved).ok()?;
+    saved["host"]["avmd_version"].as_str().map(str::to_owned)
+}
+
 /// Writes `data` to `path` through a temporary file, so a reader never sees
 /// half a report.
 fn write_atomic(path: &Path, data: &str) -> std::io::Result<()> {
@@ -180,11 +188,14 @@ impl Controller {
                 run.state
             )));
         }
-        let report = self.run_report(&run)?;
+        let mut report = self.run_report(&run)?;
         let dir = self
             .layout
             .run_dir(&run.id)
             .map_err(|e| ControllerError::Internal(e.to_string()))?;
+        if let Some(version) = version_at_the_end(&dir) {
+            report.host.avmd_version = version;
+        }
         // Only the run's own logs: the paths come from `run_report`, which
         // builds them under `logs/`.
         let tail = |rel: &str| {
@@ -230,7 +241,7 @@ impl Controller {
                 return Err(ControllerError::Conflict(format!(
                     "test run {} kept VM(s) {}; delete them first (`avm vm delete <vm>`)",
                     &run.id[..8],
-                    names.join(", ")
+                    crate::quoted(&names)
                 )));
             }
             store.delete_run(&run.id)?;

@@ -61,7 +61,7 @@ pub struct StorageUsage {
 /// Bytes a file takes on the host. On Windows this is the file length:
 /// qcow2 files are not sparse there, but a sparse file would count its full
 /// length.
-fn file_bytes(meta: &fs::Metadata) -> u64 {
+pub(crate) fn file_bytes(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

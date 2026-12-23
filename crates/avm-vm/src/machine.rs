@@ -41,6 +41,10 @@ pub struct LaunchRequest {
     /// A second serial port for a serial console login (ISO templates with
     /// a login); the supervisor holds it as a [`crate::serialline::SerialLine`].
     pub shell_serial: bool,
+    /// Continue the first serial port's log instead of starting it afresh.
+    /// The supervisor sets it when it launches the machine again for a guest
+    /// reboot, so that the log is the same as after a reset in place.
+    pub append_serial: bool,
 }
 
 /// A host folder shown to the guest as a removable USB volume.
@@ -125,7 +129,8 @@ pub trait Backend: Send + Sync {
     /// launch the machine again (QEMU under WHPX, `guest_reboot_exits`).
     fn reboot_relaunches(&self) -> bool;
     /// The log files of the VM whose directory is `vm_dir`, most useful
-    /// first. Each launch starts them afresh.
+    /// first. Each start begins them afresh; the serial log goes on over a
+    /// guest reboot, except for a live ISO's VM.
     fn log_files(&self, vm_dir: &Path) -> Vec<LogFile>;
     /// How to connect to the second serial port of a launch with
     /// `shell_serial`; `None` without one.

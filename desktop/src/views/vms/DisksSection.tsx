@@ -58,10 +58,11 @@ export function DisksSection({ vm, canChange, onChanged }: { vm: VmDetail; canCh
             <button disabled={!canChange || bytes === null} onClick={() => bytes && act(d.resize, () => disks.resize(disk.id, bytes))}>
               {d.resize}
             </button>
-            <button className="danger" disabled={!canChange} onClick={() => setDetaching(disk)}>
+            <button className="danger" disabled={!canChange || vm.snapshots.length > 0} onClick={() => setDetaching(disk)}>
               {d.detach}
             </button>
           </div>
+          {vm.snapshots.length > 0 && <p className="muted">{t.snapshots.detachLocked}</p>}
           <ConfirmDialog
             open={detaching !== null}
             title={d.detachTitle(vm.config.name)}

@@ -18,6 +18,29 @@ use super::*;
 struct FakeImages {
     calls: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
+    /// The call (by its first word) that fails, once.
+    fail_call: Mutex<Option<&'static str>>,
+    /// The snapshots inside each image: tag and content.
+    tags: Mutex<Vec<(PathBuf, String, String)>>,
+    /// Runs once in the middle of the next slow call.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl FakeImages {
+    /// Records a snapshot or copy call; fails or runs `during` if asked to.
+    fn slow(&self, call: &str) -> std::result::Result<(), String> {
+        self.calls.lock().unwrap().push(call.to_owned());
+        let hook = self.during.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let mut fail = self.fail_call.lock().unwrap();
+        if fail.is_some_and(|f| call.split(' ').next() == Some(f)) {
+            *fail = None;
+            return Err(format!("{call}: no luck"));
+        }
+        Ok(())
+    }
 }
 
 impl DiskImages for Arc<FakeImages> {
@@ -64,6 +87,9 @@ impl DiskImages for Arc<FakeImages> {
         target: &Path,
     ) -> std::result::Result<(), String> {
         self.calls.lock().unwrap().push(format!("convert {format}"));
+        if let Some(hook) = self.during.lock().unwrap().take() {
+            hook();
+        }
         if let Some(e) = self.fail.lock().unwrap().clone() {
             return Err(e);
         }
@@ -88,6 +114,71 @@ impl DiskImages for Arc<FakeImages> {
         }
         assert!(base.is_file() && !target.exists());
         std::fs::write(target, format!("overlay of {}", base.display())).map_err(|e| e.to_string())
+    }
+
+    fn snapshot_tags(&self, path: &Path) -> std::result::Result<Vec<String>, String> {
+        std::fs::metadata(path).map_err(|e| e.to_string())?;
+        self.slow("tags")?;
+        let tags = self.tags.lock().unwrap();
+        Ok(tags
+            .iter()
+            .filter(|(p, _, _)| p == path)
+            .map(|(_, tag, _)| tag.clone())
+            .collect())
+    }
+
+    fn snapshot_create(&self, path: &Path, tag: &str) -> std::result::Result<(), String> {
+        self.slow("snap-create")?;
+        let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        self.tags
+            .lock()
+            .unwrap()
+            .push((path.into(), tag.into(), content));
+        Ok(())
+    }
+
+    fn snapshot_apply(&self, path: &Path, tag: &str) -> std::result::Result<(), String> {
+        self.slow("snap-apply")?;
+        let tags = self.tags.lock().unwrap();
+        let (_, _, content) = tags
+            .iter()
+            .find(|(p, t, _)| p == path && t == tag)
+            .ok_or("no such snapshot")?;
+        std::fs::write(path, content).map_err(|e| e.to_string())
+    }
+
+    fn snapshot_delete(&self, path: &Path, tag: &str) -> std::result::Result<(), String> {
+        self.slow("snap-delete")?;
+        let mut tags = self.tags.lock().unwrap();
+        let before = tags.len();
+        tags.retain(|(p, t, _)| !(p == path && t == tag));
+        if tags.len() == before {
+            return Err("no such snapshot".into());
+        }
+        Ok(())
+    }
+
+    fn copy(
+        &self,
+        source: &Path,
+        base: Option<&Path>,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> std::result::Result<(), String> {
+        let on = base.map_or("nothing".to_owned(), |b| b.display().to_string());
+        assert!(!target.exists(), "copy must not overwrite");
+        std::fs::copy(source, target).map_err(|e| e.to_string())?;
+        let result = self.slow(&format!("copy on {on}")).and_then(|()| {
+            if [0.0, 50.0, 100.0].into_iter().all(progress) {
+                Ok(())
+            } else {
+                Err(avm_qemu::image::COPY_CANCELLED.into())
+            }
+        });
+        if result.is_err() {
+            std::fs::remove_file(target).map_err(|e| e.to_string())?;
+        }
+        result
     }
 }
 
@@ -919,6 +1010,8 @@ struct FakeBackend {
     answer_files: Mutex<Vec<String>>,
     /// What a live ISO's VM prints on its serial port at once.
     live_serial: Mutex<Option<String>>,
+    /// What a VM started from its disk prints on its serial port at once.
+    disk_serial: Mutex<Option<String>>,
     /// A live ISO's VM ends at once.
     live_exits: Mutex<bool>,
     /// What a live ISO's VM appends to its serial port later: after each
@@ -1192,6 +1285,13 @@ impl avm_vm::Backend for FakeBackend {
             std::fs::write(request.vm_dir.join("serial.log"), serial).unwrap();
             state.status = "shutdown".into();
             state.exited = Some("exit code: 0".into());
+        }
+        if request.config.live_iso.is_none()
+            && let Some(text) = self.disk_serial.lock().unwrap().clone()
+        {
+            std::fs::create_dir_all(&request.vm_dir).unwrap();
+            std::fs::write(request.vm_dir.join("serial.log"), text).unwrap();
+            state.screen = b"installed screen".to_vec();
         }
         if request.config.live_iso.is_some() || request.vm_dir.ends_with("probe") {
             std::fs::create_dir_all(&request.vm_dir).unwrap();
@@ -4509,6 +4609,24 @@ fn an_ended_run_has_a_markdown_report() {
     assert!(md.text.contains("```text\nwarn\n```"), "{}", md.text);
     let small = env.ctl.run_markdown(&queued.id, Some(1024)).unwrap();
     assert!(small.text.len() <= 1024);
+
+    // After an upgrade it still names the avmd that made the run. The run
+    // is over a moment before its report file is there.
+    let ours = format!("avmd {}", env!("CARGO_PKG_VERSION"));
+    assert!(md.text.contains(&ours), "{}", md.text);
+    let file = env.ctl.layout().run_dir(&queued.id).unwrap();
+    let file = file.join("report.json");
+    while !file.is_file() {
+        assert!(std::time::Instant::now() < deadline, "no report.json");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["host"]["avmd_version"] = "0.0.1-alpha.7".into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let old = env.ctl.run_markdown(&queued.id, None).unwrap().text;
+    assert!(old.contains("avmd 0.0.1-alpha.7"), "{old}");
+    assert!(!old.contains(&ours), "{old}");
     let err = env.ctl.run_markdown(&queued.id, Some(10)).unwrap_err();
     assert!(err.to_string().contains("at least 1024"), "{err}");
 }
@@ -5302,6 +5420,10 @@ fn persistent_runs_are_refused_on_unfit_vms() {
                    steps: [{script: x, shell: powershell}]\n";
     let err = try_run("on", windows, false);
     assert!(matches!(err, ControllerError::Invalid { .. }), "{err}");
+    // Nor can a VM that boots no ISO restart without one.
+    let boot = "schema: 3\nname: b\ntargets: [{template: any}]\nsteps: [{boot: disk}]\n";
+    let err = format!("{:?}", try_run("on", boot, false));
+    assert!(err.contains("this run uses an existing VM"), "{err}");
     // A template that does not exist does not matter on an existing VM.
     let any = "schema: 1\nname: a\ntargets: [{template: gone}]\nsteps: [{run: ['true']}]\n";
     let req = RunSuite {
@@ -5881,6 +6003,7 @@ fn a_running_install_is_offered_as_installing_and_not_listed_as_a_runtime() {
         .install_runtime(CLI, None, &mut |p| {
             if p.phase == "install" && during.is_none() {
                 during = Some(e.env.ctl.list_runtimes().unwrap());
+                assert_eq!(e.env.ctl.active_operations(), 1);
             }
             true
         })
@@ -6747,7 +6870,7 @@ fn an_iso_target_that_is_never_ready_keeps_the_screen() {
         .unwrap();
     let (run, _) = run_suite(
         &env,
-        &format!("timeout_secs: 4\n{}", iso_suite("  - serial: hi\n")),
+        &format!("timeout_secs: 10\n{}", iso_suite("  - serial: hi\n")),
         false,
     );
     assert_ne!(run.state, RunState::Passed, "{run:#?}");
@@ -6909,7 +7032,10 @@ fn a_wrong_password_is_refused_quickly() {
     let t = env.build_iso_template(&login_req("debian-live", &iso));
     assert_eq!(t.state, "failed");
     let error = t.error.unwrap();
-    assert!(error.contains("refused the login for user user"), "{error}");
+    assert!(
+        error.contains("refused the login for user \"user\""),
+        "{error}"
+    );
     assert!(!error.contains(LOGIN_PASSWORD), "{error}");
     // Right after the refusal, not at the probe's timeout.
     assert!(
@@ -7417,4 +7543,1178 @@ fn iso_vms_refuse_commands_outside_runs() {
     let err = env.ctl.submit_run(CLI, &req, None).unwrap_err().to_string();
     assert!(err.contains(want), "{err}");
     env.ctl.force_stop_vm(CLI, "live").unwrap();
+}
+
+// ---- `boot: disk` ----------------------------------------------------------
+
+/// An ISO target whose disk prints `INSTALLED up` once it is started, and
+/// whose live system turns itself off if `obeys`.
+fn boot_disk_env(tag: &str, obeys: bool) -> Env {
+    let (env, _) = iso_run_env(tag, Vec::new());
+    *env.backend.disk_serial.lock().unwrap() = Some("INSTALLED up\n".into());
+    *env.backend.obeys_powerdown.lock().unwrap() = obeys;
+    *env.backend.powers_off.lock().unwrap() = obeys;
+    env
+}
+
+fn boot_suite(after: &str) -> String {
+    format!(
+        "schema: 3\nname: i\ntargets: [{{template: simple-os, name: os}}]\nsteps:\n  \
+         - {{name: restart, boot: disk}}\n{after}"
+    )
+}
+
+fn step_output(run: &RunView, needle: &str) -> bool {
+    let logs = run.dir.join("logs");
+    logs.read_dir()
+        .unwrap()
+        .flatten()
+        .flat_map(|t| t.path().read_dir().unwrap().flatten())
+        .any(|f| {
+            std::fs::read_to_string(f.path())
+                .unwrap_or_default()
+                .contains(needle)
+        })
+}
+
+/// Whether any VM was started from its disk.
+fn started_from_disk(env: &Env) -> bool {
+    env.backend
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.config.live_iso.is_none())
+}
+
+#[test]
+fn an_iso_target_restarts_from_its_disk() {
+    let env = boot_disk_env("bdk1", true);
+    let (run, _) = run_suite(
+        &env,
+        &boot_suite("  - {serial: INSTALLED up, timeout_secs: 20}\n  - {screenshot: end}\n"),
+        false,
+    );
+    assert_eq!(run.state, RunState::Passed, "{run:#?}");
+    assert!(step_output(&run, "the live system turned itself off"));
+    let requests = env.backend.requests.lock().unwrap();
+    let [.., live, disk] = requests.as_slice() else {
+        panic!("two starts")
+    };
+    assert_eq!(live.vm_id, disk.vm_id);
+    assert_eq!(disk.config.boot, avm_domain::BootDevice::Disk);
+    assert!(disk.config.cdroms.is_empty() && disk.config.live_iso.is_none());
+    assert_eq!(disk.config.system_disk, live.config.system_disk);
+    assert!(!disk.boot_menu_enter && !disk.shell_serial && !disk.append_serial);
+    let artifacts = first_artifacts(&run);
+    let read = |f: &str| std::fs::read_to_string(artifacts.join(f)).unwrap();
+    assert!(read("serial-live.log").contains("done failed=0"));
+    assert_eq!(read("serial.log"), "INSTALLED up\n");
+    assert_eq!(read("screenshot-end.png"), "installed screen");
+    let report = std::fs::read_to_string(run.dir.join("report.json")).unwrap();
+    assert!(report.contains("iso_sha256"), "{report}");
+}
+
+#[test]
+fn text_of_the_live_system_does_not_count_after_the_restart() {
+    let env = boot_disk_env("bdk2", true);
+    let (run, _) = run_suite(
+        &env,
+        &boot_suite("  - {serial: done failed=0, timeout_secs: 2}\n"),
+        false,
+    );
+    assert_eq!(run.state, RunState::Failed, "{run:#?}");
+}
+
+#[test]
+fn a_live_system_that_stays_on_is_cut_off() {
+    let env = boot_disk_env("bdk3", false);
+    let (run, _) = run_suite(
+        &env,
+        &boot_suite("  - {serial: INSTALLED, timeout_secs: 20}\n"),
+        false,
+    );
+    assert_eq!(run.state, RunState::Passed, "{run:#?}");
+    assert!(step_output(&run, "its power was cut"));
+}
+
+#[test]
+fn a_live_system_that_reboots_instead_is_cut_off() {
+    let env = boot_disk_env("bdk4", false);
+    let (_, run) = time_after_start(&env, &boot_suite(""), reset_the_guest);
+    assert_eq!(run.state, RunState::Passed, "{run:#?}");
+    assert!(step_output(&run, "rebooted instead of turning itself off"));
+    assert!(started_from_disk(&env));
+}
+
+#[test]
+fn a_cancel_during_the_power_off_starts_nothing() {
+    let env = boot_disk_env("bdk5", false);
+    let (took, run) = time_after_start(&env, &boot_suite(""), |env| {
+        let id = env.ctl.list_runs(None).unwrap()[0].id.clone();
+        env.ctl.cancel_run(CLI, &id).unwrap();
+    });
+    assert_eq!(run.state, RunState::Cancelled, "{run:#?}");
+    assert!(took < AT_ONCE, "{took:?}");
+    assert!(!started_from_disk(&env));
+}
+
+#[test]
+fn a_failed_start_from_the_disk_is_an_error() {
+    let env = boot_disk_env("bdk6", false);
+    let (_, run) = time_after_start(&env, &boot_suite(""), |env| {
+        *env.backend.fail.lock().unwrap() = Some("no such luck".into());
+    });
+    assert_eq!(run.state, RunState::Error, "{run:#?}");
+    assert!(format!("{run:?}").contains("no such luck"), "{run:#?}");
+    // Nothing passes for the output of the system that never ran.
+    let artifacts = first_artifacts(&run);
+    assert!(artifacts.join("serial-live.log").is_file());
+    assert!(!artifacts.join("serial.log").exists());
+}
+
+#[test]
+fn the_installed_system_may_reboot() {
+    let env = boot_disk_env("bdk7", true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let yaml = boot_suite("  - {serial: second boot, timeout_secs: 30}\n");
+    let run = env
+        .ctl
+        .submit_run(CLI, &suite_req(&yaml, false), Some(tx))
+        .unwrap();
+    let mut started = 0;
+    while let Ok(e) = rx.recv_timeout(Duration::from_secs(60)) {
+        if matches!(e, RunEvent::StepStarted { .. }) {
+            started += 1;
+            if started == 2 {
+                reset_the_guest(&env);
+                std::thread::sleep(Duration::from_millis(1500));
+                let dir = env
+                    .backend
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .vm_dir
+                    .clone();
+                std::fs::write(dir.join("serial.log"), "second boot\n").unwrap();
+            }
+        }
+    }
+    let run = env.ctl.show_run(&run.id).unwrap();
+    assert_eq!(run.state, RunState::Passed, "{run:#?}");
+}
+
+#[test]
+fn a_restart_syncs_and_keeps_the_console_log() {
+    if !have_sh() {
+        return;
+    }
+    let env = login_run_env("bdk8");
+    *env.backend.disk_serial.lock().unwrap() = Some("INSTALLED up\n".into());
+    let yaml = "schema: 3\nname: i\ntargets: [{template: debian-live, name: os}]\nsteps:\n  \
+                - script: echo installing\n  - boot: disk\n  \
+                - {serial: INSTALLED up, timeout_secs: 20}\n";
+    let (run, _) = run_suite(&env, yaml, false);
+    assert_eq!(run.state, RunState::Passed, "{run:#?}");
+    let artifacts = first_artifacts(&run);
+    let console = std::fs::read(artifacts.join("console-live.log")).unwrap();
+    assert!(String::from_utf8_lossy(&console).contains("login:"));
+    assert!(!artifacts.join("console.log").exists());
+    let audit = format!("{:?}", env.ctl.audit(50).unwrap());
+    assert!(audit.contains("program \\\"sync\\\""), "{audit}");
+}
+
+#[test]
+fn only_iso_targets_restart_from_their_disk() {
+    let env = run_env("bdk9", 0);
+    let check = env
+        .ctl
+        .validate_suite(
+            CLI,
+            &ValidateSuite {
+                yaml: Some(
+                    "schema: 3\nname: b\ntargets: [{template: debian}]\nsteps: [{boot: disk}]\n"
+                        .into(),
+                ),
+                ..ValidateSuite::default()
+            },
+        )
+        .unwrap();
+    assert!(!check.valid);
+    assert_eq!(check.issues[0].path, "steps[0].boot");
+    assert!(check.issues[0].message.contains("ISO template"));
+}
+
+// ---- Snapshots and clones (ADR-0035) ----------------------------------------
+
+fn snap(vm: &str, name: &str) -> CreateSnapshot {
+    CreateSnapshot {
+        vm: vm.into(),
+        name: name.into(),
+    }
+}
+
+fn back(vm: &str, snapshot: &str, snapshot_first: bool) -> RestoreSnapshot {
+    RestoreSnapshot {
+        vm: vm.into(),
+        snapshot: snapshot.into(),
+        snapshot_first,
+    }
+}
+
+fn snap_ref(vm: &str, snapshot: &str) -> SnapshotRef {
+    SnapshotRef {
+        vm: vm.into(),
+        snapshot: snapshot.into(),
+    }
+}
+
+fn clone_req(vm: &str, name: &str) -> CloneVm {
+    CloneVm {
+        vm: vm.into(),
+        name: name.into(),
+    }
+}
+
+impl Env {
+    /// The disk file of a VM.
+    fn disk_of(&self, vm: &str) -> PathBuf {
+        self.ctl.show_vm(vm).unwrap().disks[0].path.clone()
+    }
+
+    fn dir_of(&self, vm: &str) -> PathBuf {
+        let id = self.ctl.show_vm(vm).unwrap().id;
+        self.ctl.layout().vm_dir(&id).unwrap()
+    }
+
+    /// Writes the firmware's variables and the TPM's state of a VM.
+    fn write_state(&self, vm: &str, what: &str) {
+        let dir = self.dir_of(vm);
+        std::fs::create_dir_all(dir.join("tpm")).unwrap();
+        std::fs::write(dir.join("uefi-vars.qcow2"), what).unwrap();
+        std::fs::write(dir.join("tpm").join("state"), what).unwrap();
+    }
+
+    fn read_state(&self, vm: &str) -> (Option<String>, Option<String>) {
+        let dir = self.dir_of(vm);
+        (
+            std::fs::read_to_string(dir.join("uefi-vars.qcow2")).ok(),
+            std::fs::read_to_string(dir.join("tpm").join("state")).ok(),
+        )
+    }
+
+    fn snapshot_names(&self, vm: &str) -> Vec<(String, &'static str)> {
+        self.ctl
+            .list_snapshots(vm)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.name, s.state))
+            .collect()
+    }
+
+    /// Ends the controller and opens the data directory again, as a new
+    /// `avmd` does after the old one was killed.
+    fn reopen(&self) -> Controller {
+        let root = self.ctl.layout().root().to_path_buf();
+        Controller::open(
+            DataLayout::new(root).unwrap(),
+            Box::new(Arc::clone(&self.images)),
+            Arc::clone(&self.backend) as Arc<dyn avm_vm::Backend>,
+            Box::new(Arc::clone(&self.runtimes)),
+            self._dir.0.join("run"),
+        )
+        .unwrap()
+        .0
+    }
+
+    fn no_disk_floor(&self) {
+        self.ctl
+            .set_setting(CLI, "min_free_disk", &0u64.into())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_snapshot_saves_disk_firmware_and_tpm_and_goes_back() {
+    let env = Env::new("sn1");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.write_state("t", "old");
+    std::fs::write(env.disk_of("t"), "old disk").unwrap();
+    let vm = env.ctl.create_snapshot(CLI, &snap("t", "one")).unwrap();
+    assert_eq!(vm.snapshots.len(), 1);
+    assert_eq!(
+        (vm.snapshots[0].name.as_str(), vm.snapshots[0].state),
+        ("one", "ready")
+    );
+    let id = vm.snapshots[0].id.clone();
+    assert!(env.dir_of("t").join("snapshots").join(&id).is_dir());
+
+    env.write_state("t", "new");
+    std::fs::write(env.dir_of("t").join("uefi-vars.raw"), "other format").unwrap();
+    std::fs::write(env.disk_of("t"), "new disk").unwrap();
+    // By id as well as by name.
+    let vm = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", &id, false))
+        .unwrap();
+    assert_eq!(vm.restoring, None);
+    assert_eq!(
+        env.read_state("t"),
+        (Some("old".into()), Some("old".into()))
+    );
+    assert!(!env.dir_of("t").join("uefi-vars.raw").exists());
+    assert_eq!(
+        std::fs::read_to_string(env.disk_of("t")).unwrap(),
+        "old disk"
+    );
+
+    // The snapshot is still there; deleting it leaves the state alone.
+    let vm = env.ctl.delete_snapshot(CLI, &snap_ref("t", "one")).unwrap();
+    assert!(vm.snapshots.is_empty());
+    assert!(!env.dir_of("t").join("snapshots").join(&id).exists());
+    assert!(env.images.tags.lock().unwrap().is_empty());
+    assert_eq!(env.read_state("t").0.unwrap(), "old");
+    let actions: Vec<_> = env.audit().into_iter().skip(1).collect();
+    assert_eq!(
+        actions,
+        [
+            ("snapshot.create".to_owned(), true),
+            ("snapshot.restore".to_owned(), true),
+            ("snapshot.delete".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
+fn going_back_before_the_first_start_removes_the_variables() {
+    let env = Env::new("sn2");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "fresh")).unwrap();
+    env.write_state("t", "started");
+    env.ctl
+        .restore_snapshot(CLI, &back("t", "fresh", false))
+        .unwrap();
+    assert_eq!(env.read_state("t"), (None, None));
+}
+
+#[test]
+fn going_back_restores_the_old_disk_size() {
+    let env = Env::new("sn3");
+    let vm = env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "small")).unwrap();
+    env.ctl.resize_disk(CLI, &vm.disks[0].id, 3 * GIB).unwrap();
+    let vm = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "small", false))
+        .unwrap();
+    assert_eq!(vm.disks[0].size_bytes, GIB);
+    // And it can grow again.
+    env.ctl.resize_disk(CLI, &vm.disks[0].id, 2 * GIB).unwrap();
+}
+
+#[test]
+fn snapshots_need_a_stopped_vm_with_a_disk_and_a_name() {
+    let env = Env::new("sn4");
+    env.ctl.create_vm(CLI, &create("bare", None)).unwrap();
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    let e = env
+        .ctl
+        .create_snapshot(CLI, &snap("bare", "a"))
+        .unwrap_err();
+    assert!(e.to_string().contains("no system disk"), "{e}");
+    for bad in ["", "a b", "../x", "-x"] {
+        let e = env.ctl.create_snapshot(CLI, &snap("t", bad)).unwrap_err();
+        assert!(
+            matches!(&e, ControllerError::Invalid { .. }),
+            "{bad:?}: {e}"
+        );
+    }
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    let e = env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap_err();
+    assert!(e.to_string().contains("already has a snapshot"), "{e}");
+    env.set_state("t", VmState::Running);
+    for e in [
+        env.ctl.create_snapshot(CLI, &snap("t", "b")).unwrap_err(),
+        env.ctl
+            .restore_snapshot(CLI, &back("t", "a", false))
+            .unwrap_err(),
+        env.ctl
+            .delete_snapshot(CLI, &snap_ref("t", "a"))
+            .unwrap_err(),
+        env.ctl
+            .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+            .unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("is running; stop it"), "{e}");
+    }
+    // After a crash it is as good as after a stop.
+    env.set_state("t", VmState::Crashed);
+    env.ctl.create_snapshot(CLI, &snap("t", "b")).unwrap();
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "none", false))
+        .unwrap_err();
+    assert!(matches!(e, ControllerError::NotFound(_)), "{e}");
+}
+
+#[test]
+fn a_vm_with_snapshots_keeps_its_disk_and_firmware() {
+    let env = Env::new("sn5");
+    let vm = env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    let firmware = VmChanges {
+        firmware: Some(Firmware::Bios),
+        ..Default::default()
+    };
+    let disk = vm.disks[0].id.clone();
+    for e in [
+        env.ctl.detach_disk(CLI, &disk).unwrap_err(),
+        env.ctl.edit_vm(CLI, "t", &firmware).unwrap_err(),
+        env.ctl.delete_vm(CLI, "t", true).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("has 1 snapshot; delete it"), "{e}");
+    }
+    // Everything else may change.
+    let cpus = VmChanges {
+        vcpus: Some(1),
+        ..Default::default()
+    };
+    env.ctl.edit_vm(CLI, "t", &cpus).unwrap();
+    env.ctl.delete_snapshot(CLI, &snap_ref("t", "a")).unwrap();
+    env.ctl.edit_vm(CLI, "t", &firmware).unwrap();
+    env.ctl.detach_disk(CLI, &disk).unwrap();
+}
+
+#[test]
+fn deleting_a_vm_deletes_its_snapshots() {
+    let env = Env::new("sn6");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    let dir = env.dir_of("t");
+    let gone = env.ctl.delete_vm(CLI, "t", false).unwrap();
+    assert!(gone.leftover_files.is_empty());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn an_interrupted_return_blocks_everything_but_going_back_and_deleting() {
+    let env = Env::new("sn7");
+    let vm = env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    env.ctl.create_snapshot(CLI, &snap("t", "b")).unwrap();
+    *env.images.fail_call.lock().unwrap() = Some("snap-apply");
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", false))
+        .unwrap_err();
+    assert!(e.to_string().contains("go back to it again"), "{e}");
+    let shown = env.ctl.show_vm("t").unwrap();
+    assert_eq!(shown.restoring.as_deref(), Some("a"));
+    assert!(shown.not_ready.iter().any(|i| i.field == "snapshot"));
+    let cpus = VmChanges {
+        vcpus: Some(1),
+        ..Default::default()
+    };
+    for e in [
+        env.ctl.start_vm(CLI, "t").unwrap_err(),
+        env.ctl.edit_vm(CLI, "t", &cpus).unwrap_err(),
+        env.ctl
+            .resize_disk(CLI, &vm.disks[0].id, 2 * GIB)
+            .unwrap_err(),
+        env.ctl.create_snapshot(CLI, &snap("t", "c")).unwrap_err(),
+        env.ctl
+            .delete_snapshot(CLI, &snap_ref("t", "a"))
+            .unwrap_err(),
+        env.ctl
+            .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+            .unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("was interrupted"), "{e}");
+    }
+    // The mixed state is not worth saving.
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", true))
+        .unwrap_err();
+    assert!(e.to_string().contains("incomplete"), "{e}");
+    // It outlives the controller, and any snapshot helps.
+    let next = env.reopen();
+    assert!(next.start_vm(CLI, "t").is_err());
+    let vm = next.restore_snapshot(CLI, &back("t", "b", false)).unwrap();
+    assert_eq!((vm.restoring, vm.not_ready.len()), (None, 0));
+
+    *env.images.fail_call.lock().unwrap() = Some("snap-apply");
+    assert!(next.restore_snapshot(CLI, &back("t", "a", false)).is_err());
+    next.delete_vm(CLI, "t", false).unwrap();
+}
+
+/// Going back stops between the firmware and the TPM: the VM is a mixture,
+/// says so, and is whole after the next try.
+#[test]
+fn a_return_that_stops_halfway_is_finished_by_the_next() {
+    let env = Env::new("sng");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.write_state("t", "old");
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    env.write_state("t", "new");
+    let id = env.ctl.list_snapshots("t").unwrap()[0].id.clone();
+    let blocked = env.dir_of("t").join("snapshots").join(id).join("tpm/zzz");
+    // A file that cannot be read.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/does/not/exist", &blocked).unwrap();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&blocked)
+            .unwrap()
+    };
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", true))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("restoring the firmware's state"), "{e}");
+    assert!(e.contains("saved as \"before-going-back\""), "{e}");
+    assert_eq!(
+        env.ctl.show_vm("t").unwrap().restoring.as_deref(),
+        Some("a")
+    );
+    assert!(env.ctl.start_vm(CLI, "t").is_err());
+
+    #[cfg(windows)]
+    drop(held);
+    std::fs::remove_file(&blocked).unwrap();
+    // To the saved state, then to the older one: both are whole.
+    let old = || Some("old".to_owned());
+    let new = || Some("new".to_owned());
+    env.ctl
+        .restore_snapshot(CLI, &back("t", "before-going-back", false))
+        .unwrap();
+    assert_eq!(env.read_state("t"), (new(), new()));
+    let vm = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", false))
+        .unwrap();
+    assert_eq!(vm.restoring, None);
+    assert_eq!(env.read_state("t"), (old(), old()));
+}
+
+#[test]
+fn unfinished_snapshots_are_cleaned_up_at_the_next_start() {
+    let env = Env::new("sn8");
+    let vm = env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    // Killed after the qcow2 snapshot, and before it.
+    for name in ["late", "early"] {
+        let s = env
+            .ctl
+            .store()
+            .insert_snapshot(&vm.id, &vm.disks[0].id, name, GIB)
+            .unwrap();
+        if name == "late" {
+            (&env.images as &dyn DiskImages)
+                .snapshot_create(&vm.disks[0].path, &s.id)
+                .unwrap();
+        }
+    }
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "nothing", false))
+        .unwrap_err();
+    assert!(matches!(e, ControllerError::NotFound(_)));
+    // Any snapshot operation has removed them already.
+    assert!(env.ctl.list_snapshots("t").unwrap().is_empty());
+    assert!(env.images.tags.lock().unwrap().is_empty());
+
+    let s = env
+        .ctl
+        .store()
+        .insert_snapshot(&vm.id, &vm.disks[0].id, "stuck", GIB)
+        .unwrap();
+    let next = env.reopen();
+    assert_eq!(next.list_snapshots("t").unwrap()[0].state, "creating");
+    // One that cannot be removed stays, with Delete as the way out.
+    *env.images.fail_call.lock().unwrap() = Some("tags");
+    next.tidy_vm("t");
+    assert_eq!(next.list_snapshots("t").unwrap()[0].id, s.id);
+    next.delete_snapshot(CLI, &snap_ref("t", "stuck")).unwrap();
+    assert!(next.list_snapshots("t").unwrap().is_empty());
+
+    // The start tries again: the killed `qemu-img` may still hold the disk.
+    env.ctl
+        .store()
+        .insert_snapshot(&vm.id, &vm.disks[0].id, "held", GIB)
+        .unwrap();
+    *env.images.fail_call.lock().unwrap() = Some("tags");
+    next.tidy_unfinished();
+    assert!(next.list_snapshots("t").unwrap().is_empty());
+
+    env.ctl
+        .store()
+        .insert_snapshot(&vm.id, &vm.disks[0].id, "again", GIB)
+        .unwrap();
+    // An operation it would block removes it, too.
+    next.detach_disk(CLI, &vm.disks[0].id).unwrap();
+}
+
+/// Nothing may end `avmd` in the middle of it, and no list shows it yet.
+#[test]
+fn an_import_counts_as_work() {
+    let env = Env::new("imw");
+    env.no_disk_floor();
+    let image = write_image(
+        &env.user_dir(),
+        "debian.qcow2",
+        r#"{"format": "qcow2", "virtual-size": 3221225472}"#,
+    );
+    let ctl = Arc::clone(&env.ctl);
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&ran);
+    *env.images.during.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(ctl.active_operations(), 1);
+        assert!(ctl.list_vms(true).unwrap().is_empty());
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    env.ctl
+        .import_vm(CLI, &import("big", &image, None))
+        .unwrap();
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(env.ctl.active_operations(), 0);
+}
+
+#[test]
+fn a_busy_vm_refuses_other_operations() {
+    let env = Env::new("sn9");
+    let vm = env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.no_disk_floor();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (ctl, out) = (Arc::clone(&env.ctl), Arc::clone(&seen));
+    let disk = vm.disks[0].id.clone();
+    *env.images.during.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(ctl.active_operations(), 1);
+        let mut out = out.lock().unwrap();
+        out.push(ctl.start_vm(CLI, "t").unwrap_err().to_string());
+        out.push(ctl.delete_vm(CLI, "t", false).unwrap_err().to_string());
+        out.push(ctl.detach_disk(CLI, &disk).unwrap_err().to_string());
+        out.push(
+            ctl.create_snapshot(CLI, &snap("t", "b"))
+                .unwrap_err()
+                .to_string(),
+        );
+        out.push(
+            ctl.clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+                .unwrap_err()
+                .to_string(),
+        );
+        // Looking is fine.
+        assert_eq!(ctl.show_vm("t").unwrap().snapshots[0].state, "creating");
+    }));
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 5);
+    for e in seen.iter() {
+        assert!(e.contains("busy: a snapshot is being taken"), "{e}");
+    }
+    assert_eq!(env.ctl.active_operations(), 0);
+}
+
+#[test]
+fn the_current_state_is_saved_first_when_asked() {
+    let env = Env::new("sna");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.write_state("t", "old");
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    env.write_state("t", "new");
+    env.ctl
+        .restore_snapshot(CLI, &back("t", "a", true))
+        .unwrap();
+    let names = env.snapshot_names("t");
+    assert_eq!(names.len(), 2);
+    let saved = &names[0].0;
+    assert_eq!(saved, "before-going-back");
+    assert_eq!(env.read_state("t").0.unwrap(), "old");
+    env.ctl
+        .restore_snapshot(CLI, &back("t", saved, false))
+        .unwrap();
+    assert_eq!(env.read_state("t").0.unwrap(), "new");
+    // The next ones get a number.
+    for _ in 0..2 {
+        env.ctl
+            .restore_snapshot(CLI, &back("t", "a", true))
+            .unwrap();
+    }
+    let names: Vec<_> = env
+        .snapshot_names("t")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "before-going-back-3",
+            "before-going-back-2",
+            "before-going-back",
+            "a"
+        ]
+    );
+}
+
+#[test]
+fn a_failed_snapshot_changes_nothing_and_stops_going_back() {
+    let env = Env::new("snb");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.write_state("t", "old");
+    env.ctl.create_snapshot(CLI, &snap("t", "a")).unwrap();
+    env.write_state("t", "new");
+    *env.images.fail_call.lock().unwrap() = Some("snap-create");
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", true))
+        .unwrap_err();
+    assert!(e.to_string().contains("nothing was changed"), "{e}");
+    assert_eq!(env.read_state("t").0.unwrap(), "new");
+    assert_eq!(env.snapshot_names("t"), [("a".to_owned(), "ready")]);
+    assert_eq!(env.ctl.show_vm("t").unwrap().restoring, None);
+    // Files that went missing are noticed before anything changes.
+    env.images.tags.lock().unwrap().clear();
+    let e = env
+        .ctl
+        .restore_snapshot(CLI, &back("t", "a", false))
+        .unwrap_err();
+    assert!(e.to_string().contains("missing"), "{e}");
+    assert_eq!(env.ctl.show_vm("t").unwrap().restoring, None);
+    env.ctl.delete_snapshot(CLI, &snap_ref("t", "a")).unwrap();
+}
+
+#[test]
+fn a_clone_of_a_template_vm_is_an_overlay_with_its_own_files() {
+    let env = Env::new("cl1");
+    let t = env.build_template("deb", true);
+    env.no_disk_floor();
+    let source = env
+        .ctl
+        .create_vm_from_template(CLI, &from_template("src", "deb", Some(5 * GIB)))
+        .unwrap();
+    env.write_state("src", "vars");
+    env.ctl.create_snapshot(CLI, &snap("src", "a")).unwrap();
+    std::fs::write(env.dir_of("src").join("serial.log"), "log").unwrap();
+    std::fs::write(env.disk_of("src"), "changed").unwrap();
+    env.images.calls.lock().unwrap().clear();
+    let mut percent = Vec::new();
+    let c = env
+        .ctl
+        .clone_vm(CLI, &clone_req("src", "copy"), &mut |p| {
+            percent.push(p);
+            true
+        })
+        .unwrap();
+    assert_eq!(percent, [0.0, 50.0, 100.0, 100.0]);
+    assert_eq!(
+        *env.images.calls.lock().unwrap(),
+        [format!("copy on {}", t.disk_path.display())]
+    );
+    assert_ne!(c.id, source.id);
+    assert_eq!(c.config.name, "copy");
+    assert_eq!(c.disks[0].size_bytes, 5 * GIB);
+    assert_ne!(c.disks[0].path, source.disks[0].path);
+    assert_eq!(
+        std::fs::read_to_string(&c.disks[0].path).unwrap(),
+        "changed"
+    );
+    assert_eq!(c.config.system_disk.as_ref().unwrap().path, c.disks[0].path);
+    let dir = env.dir_of("copy");
+    let seed = c.config.guest.as_ref().unwrap().seed_dir.clone().unwrap();
+    assert_eq!(seed, dir.join("seed"));
+    assert_eq!(
+        std::fs::read(seed.join("meta-data")).unwrap(),
+        std::fs::read(env.dir_of("src").join("seed").join("meta-data")).unwrap()
+    );
+    let access = env.ctl.store().guest_access(&c.id).unwrap().unwrap();
+    assert_eq!(access.key_path, dir.join("guest_key"));
+    assert!(access.key_path.is_file());
+    assert_eq!(
+        env.read_state("copy"),
+        (Some("vars".into()), Some("vars".into()))
+    );
+    // Not its snapshots, nor its logs.
+    assert!(c.snapshots.is_empty());
+    assert!(!dir.join("snapshots").exists() && !dir.join("serial.log").exists());
+    assert_eq!(c.guest.unwrap().template.as_deref(), Some("deb"));
+    // The template stays while the clone needs it.
+    env.ctl.delete_vm(CLI, "src", false).unwrap();
+    assert!(env.ctl.delete_template(CLI, "deb").is_err());
+    env.ctl.delete_vm(CLI, "copy", false).unwrap();
+}
+
+#[test]
+fn a_clone_of_a_vm_without_template_stands_alone() {
+    let env = Env::new("cl2");
+    env.no_disk_floor();
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl.create_vm(CLI, &create("bare", None)).unwrap();
+    env.images.calls.lock().unwrap().clear();
+    let c = env
+        .ctl
+        .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+        .unwrap();
+    assert_eq!(*env.images.calls.lock().unwrap(), ["copy on nothing"]);
+    assert_eq!(c.not_ready, []);
+    for (vm, name, why) in [
+        ("t", "c", "already exists"),
+        ("t", "a b", "name"),
+        ("bare", "d", "no system disk"),
+        ("none", "d", "none"),
+    ] {
+        let e = env
+            .ctl
+            .clone_vm(CLI, &clone_req(vm, name), &mut |_| true)
+            .unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    assert!(env.ctl.store().pending_clones().unwrap().is_empty());
+}
+
+#[test]
+fn a_cancelled_or_failed_clone_leaves_nothing_behind() {
+    let env = Env::new("cl3");
+    env.no_disk_floor();
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    let files = || {
+        let list = |d: PathBuf| std::fs::read_dir(d).unwrap().count();
+        (
+            list(env.ctl.layout().disks_dir()),
+            list(env.ctl.layout().vms_dir()),
+        )
+    };
+    let before = files();
+    let e = env
+        .ctl
+        .clone_vm(CLI, &clone_req("t", "c"), &mut |p| p < 50.0)
+        .unwrap_err();
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    assert_eq!(files(), before);
+    // Also when the copy is done, but not yet recorded.
+    assert!(
+        env.ctl
+            .clone_vm(CLI, &clone_req("t", "c"), &mut |p| p < 100.0)
+            .is_err()
+    );
+    assert_eq!(files(), before);
+    *env.images.fail_call.lock().unwrap() = Some("copy");
+    assert!(
+        env.ctl
+            .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+            .is_err()
+    );
+    assert_eq!(files(), before);
+    assert_eq!(env.audit().last().unwrap(), &("vm.clone".to_owned(), false));
+    env.ctl
+        .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+        .unwrap();
+}
+
+#[test]
+fn a_half_clone_is_removed_at_the_next_start() {
+    let env = Env::new("cl4");
+    let half = env.ctl.store().begin_clone("c").unwrap();
+    let layout = env.ctl.layout();
+    let disk = layout.disk_path(&half.disk_id).unwrap();
+    let dir = layout.vm_dir(&half.vm_id).unwrap();
+    std::fs::write(&disk, "half").unwrap();
+    std::fs::create_dir_all(dir.join("seed")).unwrap();
+    // Unknown files are never touched.
+    let unknown = layout.disks_dir().join(format!("{}.qcow2", "a".repeat(32)));
+    std::fs::write(&unknown, "?").unwrap();
+    assert!(env.ctl.create_vm(CLI, &create("c", None)).is_err());
+    let next = env.reopen();
+    assert!(!disk.exists() && !dir.exists() && unknown.is_file());
+    next.create_vm(CLI, &create("c", None)).unwrap();
+}
+
+#[test]
+fn the_source_is_locked_while_it_is_copied() {
+    let env = Env::new("cl5");
+    env.no_disk_floor();
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    let ctl = Arc::clone(&env.ctl);
+    *env.images.during.lock().unwrap() = Some(Box::new(move || {
+        let e = ctl.start_vm(CLI, "t").unwrap_err();
+        assert!(e.to_string().contains("being copied"), "{e}");
+        let e = ctl.create_vm(CLI, &create("c", None)).unwrap_err();
+        assert!(matches!(e, ControllerError::Conflict(_)), "{e}");
+        // Another copy does not take this one for a half one.
+        ctl.create_vm(CLI, &create("u", Some(GIB))).unwrap();
+        ctl.clone_vm(CLI, &clone_req("u", "v"), &mut |_| true)
+            .unwrap();
+        assert!(ctl.show_vm("c").is_err(), "not before it is whole");
+    }));
+    env.ctl
+        .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+        .unwrap();
+    env.ctl.show_vm("c").unwrap();
+}
+
+#[test]
+fn a_clone_needs_room() {
+    let env = Env::new("cl6");
+    env.ctl.create_vm(CLI, &create("t", Some(GIB))).unwrap();
+    env.ctl
+        .set_setting(CLI, "min_free_disk", &(1u64 << 50).into())
+        .unwrap();
+    let e = env
+        .ctl
+        .clone_vm(CLI, &clone_req("t", "c"), &mut |_| true)
+        .unwrap_err();
+    assert!(e.to_string().contains("not enough disk space"), "{e}");
+    assert!(env.ctl.store().pending_clones().unwrap().is_empty());
+}
+
+// ---- Problem reports (ADR-0036) --------------------------------------------
+
+/// What stands in every planted place and must not be in a report.
+const PLANTED: [&str; 11] = [
+    "customer_token",
+    "deb",
+    "Shop-Server",
+    "shop-server",
+    "gone-customer",
+    "customer-tool",
+    LOGIN_PASSWORD,
+    "debian-live",
+    "failed-tpl",
+    "maxmuster",
+    "OFFICE-PC",
+];
+
+fn report_host() -> ReportHost {
+    let mut redactor = avm_domain::report::Redactor::default();
+    redactor.home("/home/maxmuster");
+    redactor.user("maxmuster");
+    redactor.computer("OFFICE-PC");
+    let token = "0123456789abcdef".repeat(4);
+    ReportHost {
+        facts: vec!["Fake OS 1".into()],
+        log: vec![
+            "avmd[1]: listening on /home/maxmuster/run/avmd.sock".into(),
+            format!("avmd[1]: console at http://127.0.0.1:4711/{token}/ of VM \"deb\""),
+            "avmd[1]: console session of VM gone-customer ended after 1 s".into(),
+            "avmd[1]: no VM named \"gone-customer\" on office-pc.local".into(),
+        ],
+        crash: vec!["panicked at /home/maxmuster/src/app.rs:1".into()],
+        redactor,
+    }
+}
+
+/// Whether `text` has `word` with nothing alphanumeric around it.
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + word.len()..].chars().next();
+        let part = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        !part(before) && !part(after)
+    })
+}
+
+#[test]
+fn a_report_has_no_names_and_no_secrets() {
+    let env = login_run_env("pbr");
+    let ctl = &env.ctl;
+    ctl.create_vm(CLI, &create("deb", Some(GIB))).unwrap();
+    ctl.create_vm_from_template(CLI, &from_template("Shop-Server", "debian-live", None))
+        .unwrap();
+    // Failures that name what exists, what is gone, and a guest's program.
+    for name in ["gone-customer", "deb"] {
+        let _ = ctl.create_vm(CLI, &create(name, None));
+    }
+    ctl.edit_vm(
+        CLI,
+        "gone-customer",
+        &VmChanges {
+            name: Some("deb".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    ctl.delete_vm(CLI, "gone-customer", false).unwrap();
+    ctl.start_vm(CLI, "gone-customer").unwrap_err();
+    let id = ctl.show_vm("Shop-Server").unwrap().id;
+    for (action, detail) in [
+        (
+            "guest.exec",
+            "program \"customer-tool\", 2 argument(s): the guest is gone",
+        ),
+        (
+            "guest.download",
+            "/home/avm/Contract.pdf: No such file or directory",
+        ),
+        (
+            "guest.upload",
+            "the guest's tar failed (exit code 2): tar: Contract.pdf: no room",
+        ),
+        (
+            "test.run",
+            "the suite is not valid: unknown field `customer_token`",
+        ),
+        ("vm.logs", "see `avm vm logs gone-customer --log serial`"),
+    ] {
+        ctl.store()
+            .append_audit(&avm_storage::AuditEvent {
+                client: ClientKind::Cli,
+                client_detail: None,
+                action: action.into(),
+                target: Some(format!("vm:{id}")),
+                ok: false,
+                detail: Some(detail.into()),
+            })
+            .unwrap();
+    }
+    let failed = env.build_template("failed-tpl", false);
+    let printed = failed.error.expect("the build failed");
+    let (_, printed) = printed.split_once("Serial log:\n").expect("guest output");
+    assert!(!printed.trim().is_empty());
+    let dir = ctl.layout().vm_dir(&id).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("qemu.log"),
+        "qemu: /home/maxmuster/x: cannot open\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("serial.log"),
+        format!("shop-server login: {LOGIN_PASSWORD} {printed}\n"),
+    )
+    .unwrap();
+
+    let about = |vm: Option<&str>, template: Option<&str>, guest_output| {
+        let req = ReportRequest {
+            vm: vm.map(Into::into),
+            template: template.map(Into::into),
+            guest_output,
+        };
+        let text = ctl.problem_report(CLI, &req, report_host()).unwrap().text;
+        for word in PLANTED {
+            assert!(!has_word(&text, word), "{word} in:\n{text}");
+        }
+        assert!(!text.contains("0123456789abcdef0123"), "{text}");
+        assert_eq!(text.contains(printed.trim()), guest_output, "{text}");
+        // A file in the guest, named by the guest's `tar`.
+        assert_eq!(text.contains("Contract"), guest_output, "{text}");
+        text
+    };
+    let text = about(None, None, false);
+    for part in [
+        "System\n  Fake OS 1\n",
+        "Checks\n  host: ok:",
+        "VMs: 2 (2 stopped)",
+        "changed settings: min_free_disk = 0",
+        "templates: 2 (1 failed, 1 ready)",
+        " UTC vm.start (cli): no VM named \"<name>\"",
+        "guest.exec vm-1 (cli): program \"<name>\", 2 argument(s): the guest is gone",
+        "Last crash of the window\n  panicked at ~/src/app.rs:1\n",
+        "avmd[1]: console at http://127.0.0.1:4711/<key>/ of VM \"vm-",
+        "avmd[1]: no VM named \"<name>\" on <computer>.local\n",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in:\n{text}");
+    }
+    let text = about(Some("Shop-Server"), None, false);
+    assert!(text.contains("About vm-"), "{text}");
+    assert!(
+        text.contains("from an ISO template: Enter at the boot menu yes"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Log of the VM: qemu\n  qemu: ~/x: cannot open\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Log of the VM: serial"));
+    let text = about(Some("Shop-Server"), None, true);
+    assert!(text.contains("Log of the VM: serial\n  vm-"), "{text}");
+    let text = about(None, Some("failed-tpl"), false);
+    assert!(text.contains("About template-2\n  state: failed"), "{text}");
+    assert!(
+        text.contains("Serial log: (what the guest printed is left out)"),
+        "{text}"
+    );
+    about(None, Some("failed-tpl"), true);
+}
+
+#[test]
+fn a_report_names_the_failed_start_and_the_crash() {
+    let env = Env::new("pbr2");
+    let ctl = &env.ctl;
+    ctl.create_vm(CLI, &create("c", Some(GIB))).unwrap();
+    *env.backend.fail.lock().unwrap() = Some("QEMU: out of memory".into());
+    ctl.start_vm(CLI, "c").unwrap_err();
+    let req = ReportRequest {
+        vm: Some("c".into()),
+        ..ReportRequest::default()
+    };
+    let report = || {
+        ctl.problem_report(CLI, &req, ReportHost::default())
+            .unwrap()
+            .text
+    };
+    let text = report();
+    assert!(text.contains("last error, 2"), "{text}");
+    assert_eq!(text.matches("QEMU: out of memory").count(), 2, "{text}");
+    *env.backend.fail.lock().unwrap() = None;
+    ctl.start_vm(CLI, "c").unwrap();
+    env.backend.last_machine().lock().unwrap().exited = Some("exit code: 1".into());
+    wait_state(&env, "c", VmState::Crashed);
+    let text = report();
+    assert!(text.contains("vm.crashed vm-1 (avmd): "), "{text}");
+    assert!(text.contains("state: crashed"), "{text}");
+}
+
+#[test]
+fn a_report_is_for_the_user_and_about_one_thing() {
+    let env = Env::new("pbr3");
+    let project = env.user_dir();
+    env.ctl.set_mcp_enabled(CLI, true).unwrap();
+    let agent = agent_in(&env, &project);
+    let before = env.audit().len();
+    let ask = |caller: &Caller, vm: Option<&str>, template: Option<&str>| {
+        let req = ReportRequest {
+            vm: vm.map(Into::into),
+            template: template.map(Into::into),
+            guest_output: false,
+        };
+        env.ctl.problem_report(caller, &req, ReportHost::default())
+    };
+    let e = ask(&agent, None, None).unwrap_err();
+    assert!(matches!(e, ControllerError::NotAllowed(_)), "{e}");
+    let e = ask(CLI, Some("a"), Some("b")).unwrap_err();
+    assert!(matches!(e, ControllerError::Invalid { .. }), "{e}");
+    for (vm, template) in [(Some("nope"), None), (None, Some("nope"))] {
+        let e = ask(CLI, vm, template).unwrap_err();
+        assert!(matches!(e, ControllerError::NotFound(_)), "{e}");
+    }
+    ask(CLI, None, None).unwrap();
+    // Reading is not audited.
+    assert_eq!(env.audit().len(), before);
+}
+
+#[test]
+fn a_very_long_log_keeps_its_end() {
+    let env = Env::new("pbr4");
+    let host = ReportHost {
+        log: (0..5000)
+            .map(|i| format!("line {i} {}", "x".repeat(80)))
+            .collect(),
+        ..ReportHost::default()
+    };
+    let text = env
+        .ctl
+        .problem_report(CLI, &ReportRequest::default(), host)
+        .unwrap()
+        .text;
+    assert!(text.chars().count() < avm_domain::report::MAX_REPORT_CHARS);
+    assert!(text.contains("older lines left out"));
+    assert!(text.ends_with(&format!("line 4999 {}\n", "x".repeat(80))));
 }

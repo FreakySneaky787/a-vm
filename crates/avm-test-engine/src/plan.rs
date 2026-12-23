@@ -48,6 +48,8 @@ pub enum Command {
     Screenshot { name: String },
     /// Press keys, after the screen stood still if `when_still`.
     Keys { keys: Vec<String>, when_still: bool },
+    /// Turn the VM off, take its ISO out and start it from its disk.
+    BootDisk,
 }
 
 impl Command {
@@ -65,6 +67,9 @@ impl Command {
             }
             Command::WaitSerial(SerialPattern::Matches(p)) => {
                 format!("serial output did not match /{p}/ within {secs} s")
+            }
+            Command::BootDisk => {
+                format!("the VM was not turned off and started from its disk within {secs} s")
             }
             Command::Keys { .. } => format!("the screen did not stand still within {secs} s"),
             _ => format!("timed out after {secs} s"),
@@ -172,6 +177,8 @@ fn planned(
             keys: keys.clone(),
             when_still: step.when_still,
         }
+    } else if step.boot.is_some() {
+        Command::BootDisk
     } else {
         match (&step.run, &step.script) {
             (Some(run), _) => Command::Run {

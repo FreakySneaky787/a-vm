@@ -69,7 +69,7 @@ impl Live {
         self.store.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn runs(&self) -> MutexGuard<'_, std::collections::HashMap<String, RunEntry>> {
+    pub(crate) fn runs(&self) -> MutexGuard<'_, std::collections::HashMap<String, RunEntry>> {
         self.runs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -243,7 +243,7 @@ impl Controller {
             let vm = Self::find_vm(&store, reference);
             let target = vm.as_ref().ok().and_then(|vm| vm_target(&vm.id));
             let prepared = vm.and_then(|vm| {
-                crate::ensure_free(&store, &vm, actor)?;
+                self.live.ensure_free(&store, &vm, actor)?;
                 let host = host?;
                 self.prepare_start(&mut store, vm, &host)
             });
@@ -405,6 +405,7 @@ impl Controller {
                 boot_keys: install.boot_keys,
                 boot_menu_enter: config_boot_menu_enter,
                 shell_serial,
+                append_serial: false,
             },
             rx,
             event,
@@ -426,7 +427,7 @@ impl Controller {
         let found = {
             let store = self.store();
             Self::find_vm(&store, reference).and_then(|vm| {
-                crate::ensure_free(&store, &vm, actor)?;
+                self.live.ensure_free(&store, &vm, actor)?;
                 let commands = self.live.runs().get(&vm.id).map(|r| r.commands.clone());
                 Ok((vm, commands))
             })

@@ -123,7 +123,7 @@ impl SerialSession {
                     tail.clear();
                 }
                 Some(LoginStep::Refused) => {
-                    return Err(format!("the ISO refused the login for user {user}"));
+                    return Err(format!("the ISO refused the login for user {user:?}"));
                 }
                 Some(LoginStep::Shell) => break,
                 None if !sent_user && last_poke.elapsed() >= READY_POKE => {

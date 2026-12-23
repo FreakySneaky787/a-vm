@@ -22,6 +22,7 @@ Everything stays on your computer. No account, no cloud.
 ## What you can do with it
 
 - **Run VMs.** Create one from a template, an ISO or an existing disk image, and use its screen right in the window.
+- **Try something and go back.** Save a VM as a snapshot, or make a second one from it.
 - **Start in seconds.** Prepare Debian or Windows 11 once as a template. Every new VM starts from it.
 - **Test your software.** Write down the steps in a form or in YAML, or let A-VM propose them for your project. Each run gets clean VMs, on Linux and Windows side by side.
 - **Test your own Linux ISO.** A-VM boots it, checks its screen, and runs commands in it if you give it a login.
@@ -50,7 +51,7 @@ Windows warns about the programs because they are not signed yet: **More info �
 
 You need a 64-bit Intel or AMD processor with virtualization turned on. Bring your own Windows ISO and license; A-VM includes neither.
 
-**Not there yet:** snapshots and clones, shared folders, a shared clipboard, USB devices, and installers. The [roadmap](docs/ROADMAP.md) says what comes next.
+**Not there yet:** shared folders, a shared clipboard, USB devices, and installers. The [roadmap](docs/ROADMAP.md) says what comes next.
 
 ## Prefer the command line?
 
@@ -73,7 +74,7 @@ avm test run examples/wordcount/suite.yaml --target debian
 - [JSON output of the command line](docs/CLI_JSON.md)
 - [Glossary](docs/GLOSSARY.md): what the words mean
 - [An example project with a test suite](examples/wordcount/)
-- [Report a bug or contribute](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md)
+- Something broke? **Settings → Report a problem…** (or `avm report`), then [report the bug](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md)
 
 ## License
 

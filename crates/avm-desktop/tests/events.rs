@@ -77,7 +77,7 @@ fn pump_reports_connected_and_forwards_vm_events() {
         json!({"id": "a1", "name": "web", "state": "running", "previous": "starting", "at_ms": 1});
     fake.notify_after_subscribe(event.clone());
     let (rx, flag, handle) = spawn(&run_dir, Duration::from_millis(50));
-    assert_eq!(next(&rx), Seen::Link(Link::Connected));
+    assert_eq!(next(&rx), Seen::Link(Link::Connected { older_avmd: None }));
     assert_eq!(next(&rx), Seen::Vm(event));
     stop(&flag, handle);
 }
@@ -105,7 +105,7 @@ fn pump_does_not_report_a_lost_link_while_avmd_starts() {
         spawn_with_grace(&run_dir, Duration::from_secs(60), Duration::from_secs(3));
     std::thread::sleep(Duration::from_millis(400));
     let _fake = FakeAvmd::start(&run_dir, 1);
-    assert_eq!(next(&rx), Seen::Link(Link::Connected));
+    assert_eq!(next(&rx), Seen::Link(Link::Connected { older_avmd: None }));
     stop(&flag, handle);
 }
 
@@ -130,11 +130,20 @@ fn pump_reconnects_after_avmd_went_away() {
     let run_dir = RunDir::new(root.join("run")).unwrap();
     let first = FakeAvmd::start(&run_dir, 1);
     let (rx, flag, handle) = spawn(&run_dir, Duration::from_millis(50));
-    assert_eq!(next(&rx), Seen::Link(Link::Connected));
+    assert_eq!(next(&rx), Seen::Link(Link::Connected { older_avmd: None }));
     first.kill();
     assert!(matches!(next(&rx), Seen::Link(Link::Disconnected { .. })));
+    // Long enough for a retry that finds nobody. The link stays lost, with
+    // another reason.
+    std::thread::sleep(Duration::from_millis(300));
     let _second = FakeAvmd::start(&run_dir, 2);
-    assert_eq!(next(&rx), Seen::Link(Link::Connected));
+    let back = loop {
+        match next(&rx) {
+            Seen::Link(Link::Disconnected { .. }) => {}
+            other => break other,
+        }
+    };
+    assert_eq!(back, Seen::Link(Link::Connected { older_avmd: None }));
     stop(&flag, handle);
 }
 
@@ -155,6 +164,6 @@ fn pump_stops_when_asked() {
     let run_dir = RunDir::new(root.join("run")).unwrap();
     let _fake = FakeAvmd::start(&run_dir, 1);
     let (rx, flag, handle) = spawn(&run_dir, Duration::from_secs(60));
-    assert_eq!(next(&rx), Seen::Link(Link::Connected));
+    assert_eq!(next(&rx), Seen::Link(Link::Connected { older_avmd: None }));
     stop(&flag, handle);
 }

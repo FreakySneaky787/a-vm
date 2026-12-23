@@ -21,6 +21,8 @@ pub const CLOUD_INIT_LABEL: &str = "cidata";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmResources {
     pub serial_log: PathBuf,
+    /// Continue an existing serial log (a relaunch for a guest reboot).
+    pub append_serial: bool,
     pub qmp_socket: Option<PathBuf>,
     pub qga_socket: Option<PathBuf>,
     /// A second serial port for a serial console login (ISO templates).
@@ -49,6 +51,7 @@ impl VmResources {
     pub fn new(serial_log: PathBuf) -> Self {
         VmResources {
             serial_log,
+            append_serial: false,
             qmp_socket: None,
             qga_socket: None,
             shell_socket: None,
@@ -114,6 +117,7 @@ pub fn launch_spec_for(
         config.vcpus,
         resources.serial_log,
     );
+    spec.append_serial = resources.append_serial;
     spec.qmp_socket = resources.qmp_socket;
     spec.qga_socket = resources.qga_socket;
     spec.shell_socket = resources.shell_socket;

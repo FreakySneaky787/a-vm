@@ -617,7 +617,7 @@ impl Controller {
         let vm = Self::find_vm(&store, reference)?;
         // Waiting for readiness only looks; commands and transfers act.
         if let Some(actor) = actor {
-            crate::ensure_free(&store, &vm, actor)?;
+            self.live.ensure_free(&store, &vm, actor)?;
         }
         let name = vm.config.name.clone();
         if vm.config.live_iso.is_some() {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use avm_ipc::AgentInfo;
-use avm_mcp::{Avmd, AvmdError, Server, SideCall, serve};
+use avm_mcp::{Avmd, AvmdError, Next, Server, serve};
 use serde_json::{Value, json};
 
 /// Runs `guest.exec` until it is asked to cancel it (at most 10 s).
@@ -36,14 +36,14 @@ impl Avmd for SlowExec {
         method: &str,
         _params: Value,
         _timeout: Duration,
-        on_notification: &mut dyn FnMut(&str, &Value) -> Option<SideCall>,
+        on_notification: &mut dyn FnMut(&str, &Value) -> Next,
     ) -> Result<Value, AvmdError> {
         self.calls.lock().unwrap().push(method.to_owned());
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut notes = vec![("guest.exec_started", json!({"exec_id": "e1"}))];
         while Instant::now() < deadline {
             for (m, p) in notes.drain(..) {
-                if let Some((side, _)) = on_notification(m, &p) {
+                if let Next::Call(side, _) = on_notification(m, &p) {
                     self.calls.lock().unwrap().push(format!("side {side}"));
                     return Ok(json!({
                         "exec_id": "e1", "vm_id": "v1", "outcome": "cancelled", "seconds": 0.2,

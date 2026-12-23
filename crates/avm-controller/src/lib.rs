@@ -21,6 +21,7 @@
 
 mod access;
 mod bootloader;
+mod clones;
 mod console;
 mod diagnostics;
 mod doctor;
@@ -46,8 +47,10 @@ mod runtimes;
 mod serialshell;
 mod serialtransfer;
 mod settings;
+mod snapshots;
 mod storage;
 mod suites;
+mod support;
 mod templates;
 mod transfer;
 
@@ -91,11 +94,11 @@ pub use keys::{KeyGen, KeyPair, SshKeygen};
 pub use mcp::{MCP_DISABLED_HINT, McpStatus};
 pub use media::{MAX_MEDIA_NAME, MIN_MEDIA_PREFIX, hash_file, is_disc_image};
 pub use model::{
-    AddMedia, AttachMedia, AuditQuery, AuditView, CreateDisk, CreateTemplate, CreateVm,
-    CreateVmFromTemplate, DiskDeleted, DiskView, GuestView, ImportVm, LastErrorView, LiveIsoView,
-    LogView, MediaCheck, MediaDeleted, MediaRef, MediaView, ReadinessView, ShutdownVm,
-    TemplateDeleted, TemplateView, VmChanges, VmDeleted, VmDetail, VmEvent, VmLogs, VmLogsRequest,
-    VmSummary,
+    AddMedia, AttachMedia, AuditQuery, AuditView, CloneVm, CreateDisk, CreateSnapshot,
+    CreateTemplate, CreateVm, CreateVmFromTemplate, DiskDeleted, DiskView, GuestView, ImportVm,
+    LastErrorView, LiveIsoView, LogView, MediaCheck, MediaDeleted, MediaRef, MediaView,
+    ReadinessView, RestoreSnapshot, ShutdownVm, SnapshotRef, SnapshotView, TemplateDeleted,
+    TemplateView, VmChanges, VmDeleted, VmDetail, VmEvent, VmLogs, VmLogsRequest, VmSummary,
 };
 pub use password::{GuestSetPassword, MAX_PASSWORD_WAIT_SECS, PasswordSet};
 pub use project::{DetectProject, MAX_DETECT_READ_BYTES, ProjectDetection, Starter, StarterSuite};
@@ -107,6 +110,7 @@ pub use runtimes::{
 pub use settings::SettingView;
 pub use storage::{StorageUsage, UsageItem};
 pub use suites::{ParsedSuite, RenderedSuite, SuiteCheck, TargetCheck, ValidateSuite};
+pub use support::{ReportHost, ReportRequest, ReportText};
 pub use templates::{
     DEFAULT_BUILD_TIMEOUT_SECS, DEFAULT_GUEST_USER, MAX_BUILD_TIMEOUT_SECS, MIN_TEMPLATE_PREFIX,
 };
@@ -152,22 +156,6 @@ pub(crate) enum Actor<'a> {
     Run(&'a str),
 }
 
-/// While a test run is queued or running, its disposable VM belongs to it:
-/// clients may look at it (show, logs, console) but not change it or act
-/// inside it.
-fn ensure_free(store: &Store, vm: &VmRecord, actor: Actor<'_>) -> Result<()> {
-    if let Some(run) = store.active_run_of_vm(&vm.id)?
-        && actor != Actor::Run(&run)
-    {
-        return Err(ControllerError::InvalidState(format!(
-            "VM {:?} belongs to test run {}, which is still active; cancel the run or wait for it",
-            vm.config.name,
-            &run[..8.min(run.len())]
-        )));
-    }
-    Ok(())
-}
-
 fn ensure_inactive(vm: &VmRecord, what: &str) -> Result<()> {
     if vm.state.is_active() {
         return Err(ControllerError::InvalidState(format!(
@@ -196,6 +184,13 @@ fn remove_file(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Names for a message, each in quotation marks: a problem report replaces
+/// what stands in them (`avm_domain::report`).
+fn quoted(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+    names.join(", ")
 }
 
 fn vm_target(id: &str) -> Option<String> {
@@ -252,6 +247,11 @@ struct Live {
     /// (found by the search, never selected): shown in `runtime.list` until
     /// the controller ends. Recorded runtimes keep theirs in the store.
     checked_versions: Mutex<Vec<(PathBuf, String)>>,
+    /// VMs a snapshot or clone operation works on without the store lock,
+    /// with what it does (ADR-0035), and the ids of clones being copied.
+    busy: Mutex<HashMap<String, &'static str>>,
+    /// Imports, media copies and runtime installs under way.
+    copies: std::sync::atomic::AtomicUsize,
 }
 
 impl Controller {
@@ -302,6 +302,8 @@ impl Controller {
                 slots_changed: std::sync::Condvar::new(),
                 installing: Mutex::new(Vec::new()),
                 checked_versions: Mutex::new(Vec::new()),
+                busy: Mutex::new(HashMap::new()),
+                copies: Default::default(),
             }),
             images: Arc::from(images),
             backend,
@@ -313,6 +315,7 @@ impl Controller {
             installer: Box::new(SystemInstaller),
         };
         ctl.recover_runs()?;
+        ctl.sweep_clones(&mut ctl.store())?;
         Ok((ctl, crashed))
     }
 
@@ -449,7 +452,10 @@ impl Controller {
             .map(DiskView::from)
             .collect();
         let media = Self::media_refs(store, &vm)?;
+        let (snapshots, restoring, incomplete) = snapshots::views(store, &vm.id)?;
         let definition = vm.config.validate_definition();
+        let mut not_ready = vm.config.check_bootable().errors;
+        not_ready.extend(incomplete);
         let last_error = store.vm_last_error(&vm.id)?.map(|e| LastErrorView {
             at_ms: e.at_ms,
             message: e.message,
@@ -461,7 +467,9 @@ impl Controller {
             updated_ms: vm.updated_ms,
             run_id: vm.run_id,
             warnings: definition.warnings,
-            not_ready: vm.config.check_bootable().errors,
+            not_ready,
+            snapshots,
+            restoring,
             pid: None,
             ssh_port: None,
             last_error,
@@ -630,17 +638,23 @@ impl Controller {
         reference: &str,
         changes: &VmChanges,
     ) -> Result<VmDetail> {
+        if changes.firmware.is_some() {
+            self.tidy_vm(reference);
+        }
         let mut store = self.store();
         let vm = Self::find_vm(&store, reference);
         let target = vm.as_ref().ok().and_then(|vm| vm_target(&vm.id));
         self.audited(&mut store, client, "vm.edit", target, |store| {
             let vm = vm?;
-            ensure_free(store, &vm, Actor::Client)?;
+            self.live.ensure_free(store, &vm, Actor::Client)?;
             ensure_inactive(&vm, "editing it")?;
             let mut config = vm.config.clone();
             let changed = changes.apply(&mut config);
             if changed.is_empty() {
                 return Err(ControllerError::invalid("nothing to change"));
+            }
+            if config.firmware != vm.config.firmware {
+                Self::refuse_with_snapshots(store, &vm, "changing its firmware")?;
             }
             refuse_invalid(&config)?;
             store.update_vm_config(&vm.id, &config)?;
@@ -656,19 +670,26 @@ impl Controller {
     }
 
     /// Deletes a VM. Its disks are deleted with it, or kept detached with
-    /// `keep_disks`.
+    /// `keep_disks`, which a VM with snapshots does not allow. Its snapshots
+    /// go with it.
     pub fn delete_vm(
         &self,
         client: &Caller,
         reference: &str,
         keep_disks: bool,
     ) -> Result<VmDeleted> {
+        if keep_disks {
+            self.tidy_vm(reference);
+        }
         let mut store = self.store();
         let vm = Self::find_vm(&store, reference);
         let target = vm.as_ref().ok().and_then(|vm| vm_target(&vm.id));
         self.audited(&mut store, client, "vm.delete", target, |store| {
             let vm = vm?;
-            ensure_free(store, &vm, Actor::Client)?;
+            self.live.ensure_unclaimed(store, &vm, Actor::Client)?;
+            if keep_disks {
+                Self::refuse_with_snapshots(store, &vm, "deleting it without its disks")?;
+            }
             self.remove_vm(store, vm, keep_disks)
         })
     }
@@ -690,6 +711,7 @@ impl Controller {
             };
             // Records first, files second: a leftover file is harmless, a
             // record pointing at a deleted file is not.
+            let snapshots = store.snapshots_of_vm(&vm.id)?.len();
             let disks = store.delete_vm_with_disks(&vm.id, disposal)?;
             let ids: Vec<String> = disks.iter().map(|d| d.id.clone()).collect();
             let mut leftover = Vec::new();
@@ -716,6 +738,9 @@ impl Controller {
             }
             if !detached_disks.is_empty() {
                 detail.push_str(&format!(", kept disks {}", detached_disks.join(", ")));
+            }
+            if snapshots > 0 {
+                detail.push_str(&format!(", with {snapshots} snapshot(s)"));
             }
             if !leftover.is_empty() {
                 detail.push_str(&format!(", {} file(s) left behind", leftover.len()));
@@ -751,9 +776,9 @@ impl Controller {
 
     /// The VM a disk may be attached to: inactive and without a system disk
     /// (VM configuration v1 has exactly one disk slot).
-    fn attachable_vm(store: &Store, reference: &str) -> Result<VmRecord> {
+    fn attachable_vm(&self, store: &Store, reference: &str) -> Result<VmRecord> {
         let vm = Self::find_vm(store, reference)?;
-        ensure_free(store, &vm, Actor::Client)?;
+        self.live.ensure_free(store, &vm, Actor::Client)?;
         ensure_inactive(&vm, "changing its disks")?;
         if vm.config.system_disk.is_some() {
             return Err(ControllerError::Conflict(format!(
@@ -778,7 +803,7 @@ impl Controller {
         self.audited(&mut store, client, "disk.create", None, |store| {
             check_disk_size(req.size_bytes)?;
             let vm = match &req.vm {
-                Some(r) => Some(Self::attachable_vm(store, r)?),
+                Some(r) => Some(self.attachable_vm(store, r)?),
                 None if req.bus.is_some() => {
                     return Err(ControllerError::invalid("bus needs a VM to attach to"));
                 }
@@ -840,7 +865,7 @@ impl Controller {
                     disk.id
                 )));
             }
-            let vm = Self::attachable_vm(store, vm)?;
+            let vm = self.attachable_vm(store, vm)?;
             let config = Self::with_system_disk(&vm, &disk.path, bus);
             refuse_invalid(&config)?;
             store.attach_disk(&disk.id, &vm.id, &config)?;
@@ -853,6 +878,12 @@ impl Controller {
     }
 
     pub fn detach_disk(&self, client: &Caller, disk: &str) -> Result<VmDetail> {
+        let owner = Self::find_disk(&self.store(), disk)
+            .ok()
+            .and_then(|d| d.vm_id);
+        if let Some(vm) = owner {
+            self.tidy_vm(&vm);
+        }
         let mut store = self.store();
         let found = Self::find_disk(&store, disk);
         let target = found.as_ref().ok().and_then(|d| disk_target(&d.id));
@@ -867,8 +898,9 @@ impl Controller {
             let vm = store
                 .vm(vm_id)?
                 .ok_or_else(|| ControllerError::Internal(format!("VM {vm_id} vanished")))?;
-            ensure_free(store, &vm, Actor::Client)?;
+            self.live.ensure_free(store, &vm, Actor::Client)?;
             ensure_inactive(&vm, "changing its disks")?;
+            Self::refuse_with_snapshots(store, &vm, "detaching its disk")?;
             let mut config = vm.config.clone();
             if config.system_disk.as_ref().map(|d| &d.path) == Some(&disk.path) {
                 config.system_disk = None;
@@ -899,7 +931,7 @@ impl Controller {
             if let Some(vm_id) = &disk.vm_id
                 && let Some(vm) = store.vm(vm_id)?
             {
-                ensure_free(store, &vm, Actor::Client)?;
+                self.live.ensure_free(store, &vm, Actor::Client)?;
                 ensure_inactive(&vm, "resizing its disk")?;
             }
             self.images

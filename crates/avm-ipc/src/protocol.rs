@@ -14,7 +14,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// A-VM IPC protocol version. A server rejects clients with another major
 /// version; minor versions only add optional fields and methods.
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 38;
+pub const PROTOCOL_MINOR: u32 = 41;
 
 /// Largest message, without the trailing newline. Bulk data (console
 /// frames, files) never goes through JSON-RPC messages.

@@ -10,7 +10,7 @@ use avm_domain::{
     BootDevice, ConfigIssue, DiskBus, Display, Firmware, GuestAgentSource, GuestOs, Network,
     VmConfig, VmState,
 };
-use avm_storage::{AuditRecord, DISK_FORMAT, DiskRecord, VmRecord};
+use avm_storage::{AuditRecord, DISK_FORMAT, DiskRecord, SnapshotRecord, VmRecord};
 use serde::{Deserialize, Serialize};
 
 fn default_guest_os() -> GuestOs {
@@ -211,6 +211,80 @@ pub struct VmDetail {
     /// last check of this run found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_iso: Option<LiveIsoView>,
+    /// Newest first.
+    pub snapshots: Vec<SnapshotView>,
+    /// The snapshot the VM was going back to when that was interrupted. Its
+    /// state is incomplete: it can only go back again (to any snapshot) or
+    /// be deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<String>,
+}
+
+/// A snapshot of a VM (`snapshot.list`, `vm.show`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SnapshotView {
+    pub id: String,
+    pub name: String,
+    /// `ready`, or `creating`/`deleting` for an unfinished one, which can
+    /// only be deleted.
+    pub state: &'static str,
+    pub created_ms: i64,
+    /// The disk's virtual size then; going back restores it.
+    pub disk_size_bytes: u64,
+}
+
+impl From<SnapshotRecord> for SnapshotView {
+    fn from(s: SnapshotRecord) -> Self {
+        SnapshotView {
+            id: s.id,
+            name: s.name,
+            state: s.state.as_str(),
+            created_ms: s.created_ms,
+            disk_size_bytes: s.disk_size_bytes,
+        }
+    }
+}
+
+/// `snapshot.create`: saves the state of a VM that is off.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSnapshot {
+    /// VM name or id.
+    pub vm: String,
+    /// The snapshot's name; unused within the VM.
+    pub name: String,
+}
+
+/// `snapshot.restore`: takes a VM back to a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreSnapshot {
+    pub vm: String,
+    /// Snapshot name or id.
+    pub snapshot: String,
+    /// Take a snapshot of the current state first. Without it, everything
+    /// since `snapshot` is lost.
+    #[serde(default)]
+    pub snapshot_first: bool,
+}
+
+/// `snapshot.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRef {
+    pub vm: String,
+    /// Snapshot name or id.
+    pub snapshot: String,
+}
+
+/// `vm.clone`: copies a VM that is off.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneVm {
+    /// The VM to copy, by name or id.
+    pub vm: String,
+    /// The copy's name.
+    pub name: String,
 }
 
 /// A VM that boots an ISO template's live ISO (`vm.show`).

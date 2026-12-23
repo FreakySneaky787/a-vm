@@ -12,6 +12,8 @@ import { useLinkRefresh } from "../../api/useLinkRefresh";
 import { failed, REFRESH, type Load } from "../../api/useVmList";
 import { useToast } from "../../shell/toasts";
 import { formatBytes, formatTime, shortId } from "../format";
+import { useReport } from "../report/ReportContext";
+import { reportTexts } from "../report/texts";
 import { ConfirmDialog } from "../vms/ConfirmDialog";
 import { vmTexts } from "../vms/texts";
 import { CreateTemplateDialog } from "./CreateTemplateDialog";
@@ -34,6 +36,7 @@ export function TemplatesView({
   const [creating, setCreating] = useState<"linux" | "windows11" | null>(null);
   const [deleting, setDeleting] = useState<TemplateView | null>(null);
   const toast = useToast();
+  const openReport = useReport();
 
   // The 2 s and 10 s refreshes may overlap: only the newest answer counts.
   const latest = useRef(0);
@@ -206,6 +209,7 @@ export function TemplatesView({
             {shown.kind === "live_iso" && shown.state === "ready" && (
               <button onClick={() => void testIso(shown)}>{t.testIso}</button>
             )}
+            <button onClick={() => openReport({ kind: "template", id: shown.id })}>{reportTexts.open}</button>
             <button className="danger" disabled={shown.state === "building"} onClick={() => setDeleting(shown)}>
               {t.delete}
             </button>

@@ -455,6 +455,7 @@ impl BuildJob {
             // supervisor).
             boot_menu_enter: false,
             shell_serial: login.is_some(),
+            append_serial: false,
         };
         let mut machine = self
             .backend
@@ -697,6 +698,7 @@ impl BuildJob {
             boot_keys: false,
             boot_menu_enter: false,
             shell_serial: false,
+            append_serial: false,
         };
         let mut machine = self
             .backend
@@ -918,6 +920,7 @@ impl BuildJob {
             boot_keys: false,
             boot_menu_enter: false,
             shell_serial: false,
+            append_serial: false,
         };
         let launch = || {
             self.backend
@@ -1665,7 +1668,7 @@ impl Controller {
                 return Err(ControllerError::Conflict(format!(
                     "template {:?} is used by the VM(s) {}; delete them first",
                     t.name,
-                    view.vms.join(", ")
+                    crate::quoted(&view.vms)
                 )));
             }
             store.delete_template(&t.id)?;

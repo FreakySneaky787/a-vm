@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use avm_qemu::image::{SnapshotAction, change_snapshot, copy_qcow2, snapshot_tags};
 use avm_qemu::{
     RuntimeCache, convert_to_qcow2, create_overlay_sized, create_qcow2, image_info, resize_qcow2,
 };
@@ -27,6 +28,24 @@ pub trait DiskImages: Send + Sync {
     /// image `base`, with a virtual size of `size_bytes`. `base` is never
     /// written.
     fn create_overlay(&self, base: &Path, target: &Path, size_bytes: u64) -> Result<(), String>;
+    /// The tags of the snapshots inside a qcow2 image.
+    fn snapshot_tags(&self, path: &Path) -> Result<Vec<String>, String>;
+    /// Saves the image's current state inside it as `tag`.
+    fn snapshot_create(&self, path: &Path, tag: &str) -> Result<(), String>;
+    /// Makes the saved state the current one, the virtual size included.
+    fn snapshot_apply(&self, path: &Path, tag: &str) -> Result<(), String>;
+    fn snapshot_delete(&self, path: &Path, tag: &str) -> Result<(), String>;
+    /// Copies the current state of the qcow2 image `source` into `target`
+    /// (must not exist), without its snapshots: on `base`, its own backing
+    /// image, or standalone. `progress` gets the percentage and cancels
+    /// when it returns `false`. Leaves no `target` behind on error.
+    fn copy(
+        &self,
+        source: &Path,
+        base: Option<&Path>,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<(), String>;
 }
 
 /// `qemu-img` from the QEMU runtime. The runtime is located and verified on
@@ -66,5 +85,31 @@ impl DiskImages for QemuImg {
 
     fn create_overlay(&self, base: &Path, target: &Path, size_bytes: u64) -> Result<(), String> {
         create_overlay_sized(&*self.runtime.get()?, base, target, Some(size_bytes))
+    }
+
+    fn snapshot_tags(&self, path: &Path) -> Result<Vec<String>, String> {
+        snapshot_tags(&*self.runtime.get()?, path)
+    }
+
+    fn snapshot_create(&self, path: &Path, tag: &str) -> Result<(), String> {
+        change_snapshot(&*self.runtime.get()?, path, SnapshotAction::Create, tag)
+    }
+
+    fn snapshot_apply(&self, path: &Path, tag: &str) -> Result<(), String> {
+        change_snapshot(&*self.runtime.get()?, path, SnapshotAction::Apply, tag)
+    }
+
+    fn snapshot_delete(&self, path: &Path, tag: &str) -> Result<(), String> {
+        change_snapshot(&*self.runtime.get()?, path, SnapshotAction::Delete, tag)
+    }
+
+    fn copy(
+        &self,
+        source: &Path,
+        base: Option<&Path>,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<(), String> {
+        copy_qcow2(&*self.runtime.get()?, source, base, target, progress)
     }
 }

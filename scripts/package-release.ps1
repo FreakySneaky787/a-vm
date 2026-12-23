@@ -19,6 +19,14 @@ try {
     if ($status) { throw 'the working tree has changes; release archives are built from a clean commit' }
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
 
+    # The check reads the installed npm packages, which a fresh clone lacks.
+    Push-Location desktop
+    try {
+        & npm ci --ignore-scripts --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed with exit code $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
     & py -3 -I scripts\third_party.py check
     if ($LASTEXITCODE -ne 0) { throw "third_party.py check failed with exit code $LASTEXITCODE" }
 

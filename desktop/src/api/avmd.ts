@@ -62,6 +62,16 @@ export async function call<T>(method: string, params?: unknown, options?: CallOp
   }
 }
 
+/** Ends the older avmd that still runs after an upgrade, unless it works on
+ * something, and starts this A-VM's. */
+export async function replaceOlderAvmd(): Promise<void> {
+  try {
+    await invoke<void>("replace_older_avmd");
+  } catch (raw) {
+    throw toAvmdError("replace_older_avmd", raw);
+  }
+}
+
 export const avmd = {
   version: (o?: CallOptions) => call<VersionServer>("version", {}, o),
   doctor: (o?: CallOptions) => call<DoctorReport>("doctor", {}, o),

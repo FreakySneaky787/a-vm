@@ -15,6 +15,9 @@ import { vms } from "../../api/vms";
 import { useToast } from "../../shell/toasts";
 import { formatMemory, formatTime, shortId } from "../format";
 import { actionsFor } from "./actions";
+import { useReport } from "../report/ReportContext";
+import { reportTexts } from "../report/texts";
+import { CloneDialog } from "./CloneDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DeleteDialog } from "./DeleteDialog";
 import { ConsoleSection } from "./ConsoleSection";
@@ -23,6 +26,7 @@ import { LogsSection } from "./LogsSection";
 import { MediaSection } from "./MediaSection";
 import { EditDialog } from "./EditDialog";
 import { PasswordDialog } from "./PasswordDialog";
+import { SnapshotsSection } from "./SnapshotsSection";
 import { vmTexts as t } from "./texts";
 
 /** avmd's code for an unknown VM, disk or media (`codes::NOT_FOUND`). */
@@ -55,7 +59,9 @@ export function VmDetails({
   const [editing, setEditing] = useState(false);
   const [settingPassword, setSettingPassword] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [cloning, setCloning] = useState(false);
   const toast = useToast();
+  const openReport = useReport();
   const latest = useRef(0);
   // Events of this VM so far: an action's answer counts only if none came.
   const events = useRef(0);
@@ -104,11 +110,16 @@ export function VmDetails({
         {shown.message}
       </p>
     );
-  const vm = shown.vm;
+  // An avmd of 0.1.0-alpha.1 that still runs after an upgrade sends none.
+  const vm: VmDetail = { ...shown.vm, snapshots: (shown.vm.snapshots as VmDetail["snapshots"] | undefined) ?? [] };
   const c = vm.config;
   // avmd refuses to start a VM with `not_ready` issues; they are shown below.
   const allowed = { ...actionsFor(vm.state) };
   allowed.start = allowed.start && vm.not_ready.length === 0;
+
+  // After an interrupted return the VM can only go back again or be deleted.
+  const incomplete = vm.restoring != null;
+  const canChange = allowed.change && !incomplete;
 
   const run = (action: Action) => {
     if (busy) return;
@@ -155,10 +166,17 @@ export function VmDetails({
         </button>
         <button
           onClick={() => setEditing(true)}
-          disabled={busy || !allowed.change}
+          disabled={busy || !canChange}
           title={allowed.change ? undefined : t.changeHint}
         >
           {t.actions.edit}
+        </button>
+        <button
+          onClick={() => setCloning(true)}
+          disabled={busy || !canChange || vm.disks.length === 0}
+          title={allowed.change ? undefined : t.changeHint}
+        >
+          {t.actions.clone}
         </button>
         <button
           className="danger"
@@ -169,8 +187,8 @@ export function VmDetails({
           {t.actions.delete}
         </button>
       </div>
-      {vm.guest && (
-        <div className="toolbar">
+      <div className="toolbar">
+        {vm.guest && (
           <button
             onClick={() => setSettingPassword(true)}
             disabled={vm.state !== "running"}
@@ -178,8 +196,9 @@ export function VmDetails({
           >
             {t.password.action}
           </button>
-        </div>
-      )}
+        )}
+        <button onClick={() => openReport({ kind: "vm", id: vm.id })}>{reportTexts.open}</button>
+      </div>
       {settingPassword && vm.guest && (
         <PasswordDialog vm={vm.id} name={c.name} user={vm.guest.user} onClose={() => setSettingPassword(false)} />
       )}
@@ -196,6 +215,7 @@ export function VmDetails({
           }}
         />
       )}
+      {cloning && <CloneDialog vm={vm} onClose={() => setCloning(false)} onCloned={onChanged} />}
       {deleting && <DeleteDialog vm={vm} open onClose={() => setDeleting(false)} onDeleted={onGone} />}
       <ConfirmDialog
         open={confirmStop}
@@ -273,8 +293,9 @@ export function VmDetails({
         )}
       </dl>
       <ConsoleSection key={vm.id} vm={vm} autoOpen={openConsole} />
-      <DisksSection vm={vm} canChange={allowed.change} onChanged={hardwareChanged} />
-      <MediaSection vm={vm} canChange={allowed.change} onChanged={hardwareChanged} />
+      <DisksSection vm={vm} canChange={canChange} onChanged={hardwareChanged} />
+      <SnapshotsSection vm={vm} canChange={allowed.change} onChanged={hardwareChanged} />
+      <MediaSection vm={vm} canChange={canChange} onChanged={hardwareChanged} />
       <LogsSection vm={vm.id} />
     </>
   );

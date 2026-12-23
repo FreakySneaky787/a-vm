@@ -56,7 +56,7 @@ fn creates_schema_in_a_new_data_dir() {
     let tmp = TempData::new("fresh");
     let store = tmp.open();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     assert_eq!(
         tables(store.conn()),
         [
@@ -64,11 +64,13 @@ fn creates_schema_in_a_new_data_dir() {
             "disks",
             "guest_access",
             "media",
+            "pending_clones",
             "run_steps",
             "run_targets",
             "runs",
             "runtimes",
             "settings",
+            "snapshots",
             "template_logins",
             "templates",
             "vms"
@@ -1471,4 +1473,227 @@ fn steps_are_recorded_once_per_place() {
         steps,
         [step(0, StepResult::Pass), step(1, StepResult::Fail)]
     );
+}
+
+// ---- Schema v10: snapshots and clones ---------------------------------------
+
+/// A VM with a disk of `size` bytes; returns their ids.
+fn vm_with_disk(store: &mut Store, name: &str, size: u64) -> (String, String) {
+    let c = config(name);
+    let vm = store.insert_vm(&c).unwrap();
+    let disk = NewDisk {
+        id: store.new_id().unwrap(),
+        path: c.system_disk.as_ref().unwrap().path.clone(),
+        size_bytes: size,
+    };
+    store.insert_disk(&disk, Some((&vm.id, &c))).unwrap();
+    (vm.id, disk.id)
+}
+
+#[test]
+fn a_snapshot_lives_and_goes_with_its_vm() {
+    let tmp = TempData::new("snap");
+    let mut store = tmp.open();
+    let (vm, disk) = vm_with_disk(&mut store, "a", 1 << 30);
+    let one = store.insert_snapshot(&vm, &disk, "one", 1 << 30).unwrap();
+    assert_eq!(one.state, SnapshotState::Creating);
+    assert_eq!(
+        store.unfinished_snapshots().unwrap(),
+        std::slice::from_ref(&one)
+    );
+    store
+        .set_snapshot_state(&one.id, SnapshotState::Ready)
+        .unwrap();
+    let two = store.insert_snapshot(&vm, &disk, "two", 1 << 30).unwrap();
+    let names: Vec<_> = store
+        .snapshots_of_vm(&vm)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.name, s.state))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("two".to_owned(), SnapshotState::Creating),
+            ("one".to_owned(), SnapshotState::Ready)
+        ]
+    );
+    store.delete_snapshot(&two.id).unwrap();
+    assert!(store.unfinished_snapshots().unwrap().is_empty());
+    // The VM's deletion is not held up by its snapshots.
+    store
+        .delete_vm_with_disks(&vm, DiskDisposal::Delete)
+        .unwrap();
+    assert!(store.snapshots_of_vm(&vm).unwrap().is_empty());
+}
+
+#[test]
+fn snapshot_names_are_unique_within_a_vm() {
+    let tmp = TempData::new("snapname");
+    let mut store = tmp.open();
+    let (a, da) = vm_with_disk(&mut store, "a", 1 << 30);
+    let (b, db) = vm_with_disk(&mut store, "b", 1 << 30);
+    store.insert_snapshot(&a, &da, "same", 1 << 30).unwrap();
+    store.insert_snapshot(&b, &db, "same", 1 << 30).unwrap();
+    let err = store.insert_snapshot(&a, &da, "same", 1 << 30).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::Conflict(m) if m.contains("same")),
+        "{err}"
+    );
+}
+
+#[test]
+fn finishing_a_return_restores_the_disk_size() {
+    let tmp = TempData::new("snapback");
+    let mut store = tmp.open();
+    let (vm, disk) = vm_with_disk(&mut store, "a", 1 << 30);
+    let s = store.insert_snapshot(&vm, &disk, "one", 1 << 30).unwrap();
+    // One that is not finished cannot be gone back to.
+    assert!(store.begin_restore(&vm, &s.id).is_err());
+    store
+        .set_snapshot_state(&s.id, SnapshotState::Ready)
+        .unwrap();
+    store.set_disk_size(&disk, 2 << 30).unwrap();
+    assert!(store.finish_restore(&vm).is_err(), "nothing to finish");
+    store.begin_restore(&vm, &s.id).unwrap();
+    drop(store);
+    let mut store = tmp.open();
+    assert_eq!(store.restoring(&vm).unwrap().as_ref(), Some(&s.id));
+    store.finish_restore(&vm).unwrap();
+    assert_eq!(store.restoring(&vm).unwrap(), None);
+    assert_eq!(store.disk(&disk).unwrap().unwrap().size_bytes, 1 << 30);
+}
+
+#[test]
+fn a_pending_clone_reserves_its_name() {
+    let tmp = TempData::new("clonename");
+    let mut store = tmp.open();
+    let (vm, _) = vm_with_disk(&mut store, "a", 1 << 30);
+    assert!(matches!(
+        store.begin_clone("a"),
+        Err(StorageError::Conflict(_))
+    ));
+    let clone = store.begin_clone("b").unwrap();
+    assert!(matches!(
+        store.begin_clone("b"),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.insert_vm(&config("b")),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.update_vm_config(&vm, &config("b")),
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(
+        store.pending_clones().unwrap(),
+        std::slice::from_ref(&clone)
+    );
+    store.abandon_clone(&clone.vm_id).unwrap();
+    store.insert_vm(&config("b")).unwrap();
+}
+
+#[test]
+fn a_clone_is_stored_whole() {
+    let tmp = TempData::new("clone");
+    let mut store = tmp.open();
+    let clone = store.begin_clone("b").unwrap();
+    let c = config("b");
+    let disk = NewDisk {
+        id: clone.disk_id.clone(),
+        path: c.system_disk.as_ref().unwrap().path.clone(),
+        size_bytes: 5,
+    };
+    let access = GuestAccess {
+        key_path: "/k/guest_key".into(),
+        host_public_key: "ssh-ed25519 AAAA".into(),
+    };
+    // A template that does not exist: nothing of the clone is stored.
+    let base = OverlayBase {
+        path: "/t/disk.qcow2".into(),
+        sha512: "ab".repeat(64),
+        template_id: Some("0".repeat(32)),
+    };
+    assert!(
+        store
+            .finish_clone(&clone, &c, &disk, Some(&base), Some(&access))
+            .is_err()
+    );
+    assert!(store.vm_by_name("b").unwrap().is_none());
+    assert_eq!(store.pending_clones().unwrap().len(), 1);
+
+    let base = OverlayBase {
+        template_id: None,
+        ..base
+    };
+    let vm = store
+        .finish_clone(&clone, &c, &disk, Some(&base), Some(&access))
+        .unwrap();
+    assert_eq!(store.vm(&clone.vm_id).unwrap(), Some(vm));
+    let disks = store.disks_of_vm(&clone.vm_id).unwrap();
+    assert_eq!(disks[0].base, Some((base.path, base.sha512)));
+    assert_eq!(store.guest_access(&clone.vm_id).unwrap(), Some(access));
+    assert!(store.pending_clones().unwrap().is_empty());
+}
+
+#[test]
+fn v9_stores_migrate_to_v10() {
+    let tmp = TempData::new("v9-to-v10");
+    std::fs::create_dir_all(tmp.layout().root()).unwrap();
+    let mut conn = Connection::open(tmp.layout().database()).unwrap();
+    apply_migrations(&mut conn, &MIGRATIONS[..9]).unwrap();
+    let id: String = conn
+        .query_row(
+            "INSERT INTO vms (name, config_json, created_ms, updated_ms)
+             VALUES ('old', ?1, 1, 1) RETURNING id",
+            [config("old").to_json()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    let store = tmp.open();
+    assert!(store.vm(&id).unwrap().is_some());
+    assert_eq!(store.restoring(&id).unwrap(), None);
+    assert!(store.snapshots_of_vm(&id).unwrap().is_empty());
+}
+
+#[test]
+fn failed_audit_has_failures_and_crashes_newest_first() {
+    let tmp = TempData::new("audit-failed");
+    let mut store = tmp.open();
+    for (action, ok) in [
+        ("vm.start", false),
+        ("vm.start", true),
+        ("vm.crashed", true),
+        ("template.mark_failed", true),
+        ("vm.mark_crashed", true),
+        ("disk.create", false),
+    ] {
+        store
+            .append_audit(&AuditEvent {
+                client: ClientKind::Cli,
+                client_detail: None,
+                action: action.into(),
+                target: None,
+                ok,
+                detail: None,
+            })
+            .unwrap();
+    }
+    let actions = |limit| -> Vec<String> {
+        let events = store.failed_audit(limit).unwrap();
+        events.into_iter().map(|r| r.event.action).collect()
+    };
+    assert_eq!(
+        actions(10),
+        [
+            "disk.create",
+            "vm.mark_crashed",
+            "template.mark_failed",
+            "vm.crashed",
+            "vm.start"
+        ]
+    );
+    assert_eq!(actions(1), ["disk.create"]);
 }

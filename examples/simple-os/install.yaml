@@ -1,0 +1,117 @@
+# Installs Simple OS (https://github.com/FreakySneaky787/Simple-OS) with its own
+# installer on an empty disk, checks the files, then starts the installed
+# system from that disk through the firmware and its boot loader.
+#
+# The installer has no unattended mode, so the suite drives its window with
+# xdotool from the live image. Three clicks use fixed positions on the
+# 1920x1080 screen: a changed layout of the desktop or installer needs new ones.
+#
+# Needs two templates, one for each firmware:
+#   echo live | avm template create --name simple-os-bios --iso Simple-OS.iso --os linux --login simple --firmware bios
+#   echo live | avm template create --name simple-os-uefi --iso Simple-OS.iso --os linux --login simple --firmware uefi
+#   avm test run examples/simple-os/install.yaml
+schema: 3
+name: simple-os-install
+targets:
+  - template: simple-os-bios
+    name: bios
+  - template: simple-os-uefi
+    name: uefi
+timeout_secs: 1800
+steps:
+  - name: open the installer
+    script: |
+      export DISPLAY=:0
+      for i in $(seq 60); do wmctrl -l 2>/dev/null | grep -q "Welcome to Simple OS" && break; sleep 1; done
+      sleep 3; wmctrl -c "Welcome to Simple OS"; sleep 1
+      xdotool mousemove 60 145 click --repeat 2 --delay 120 1
+      for i in $(seq 60); do wmctrl -l | grep -q "Simple OS Installer" && break; sleep 1; done
+      wmctrl -l | grep "Simple OS Installer" || exit 1
+      sleep 8
+    timeout_secs: 200
+  - name: erase the disk
+    script: |
+      export DISPLAY=:0
+      for page in location keyboard partitions; do xdotool key --clearmodifiers alt+n; sleep 4; done
+      xdotool mousemove 645 354 click 1; sleep 3
+      xdotool key --clearmodifiers alt+n; sleep 3
+  - name: create the user
+    script: |
+      export DISPLAY=:0
+      xdotool type --delay 60 "tester"; sleep 1
+      for i in 1 2 3; do xdotool key Tab; sleep 0.3; done
+      xdotool type --delay 60 "simple-os-test1"; xdotool key Tab; sleep 0.3
+      xdotool type --delay 60 "simple-os-test1"; sleep 1
+      xdotool mousemove 645 542 click 1; sleep 1   # log in automatically
+  - screenshot: users
+  - name: install
+    script: |
+      export DISPLAY=:0
+      xdotool key --clearmodifiers alt+n; sleep 4
+      xdotool key --clearmodifiers alt+i
+      start=$(date +%s); quiet=0
+      while [ $(( $(date +%s) - start )) -lt 1100 ]; do
+        sleep 3
+        c=$(pgrep -x calamares) || { echo "the installer has ended"; exit 1; }
+        root=$(findmnt -rno TARGET | grep -m1 '^/tmp/calamares-root-[^/]*$')
+        # Done: the target no longer has the installer, and no job runs any more.
+        if [ -n "$root" ] && ls "$root"/boot/initrd.img-* >/dev/null 2>&1 && [ ! -e "$root/usr/bin/calamares" ] && ! pgrep -P "$c" >/dev/null
+        then quiet=$((quiet + 1)); else quiet=0; fi
+        [ "$quiet" -ge 5 ] && { echo "installed after $(( $(date +%s) - start )) s"; exit 0; }
+      done
+      echo "not finished: root=$root"; pgrep -aP "$c"; exit 1
+    timeout_secs: 1200
+  - screenshot: finished
+  - name: installed files
+    script: |
+      sudo mkdir -p /mnt/t
+      sudo mount "$(lsblk -rnpo NAME,FSTYPE /dev/vda | awk '$2 == "ext4" {print $1; exit}')" /mnt/t || exit 1
+      cd /mnt/t; bad=0; no() { echo "PROBLEM: $*"; bad=1; }
+      grep PRETTY_NAME etc/os-release
+      grep -q '^tester:x:1000:' etc/passwd || no "user tester is missing"
+      grep -q '^simple:' etc/passwd && no "the live user is still there"
+      [ -e usr/bin/calamares ] && no "the installer is still there"
+      sudo test -e etc/sudoers.d/simple-nopasswd && no "sudo without a password is still there"
+      sudo test -e etc/polkit-1/rules.d/49-simpleos-live.rules && no "the live polkit rule is still there"
+      ls boot/vmlinuz-* boot/initrd.img-* || no "no kernel"
+      exit $bad
+    continue_on_failure: true
+  - name: boot loader
+    script: |
+      sudo grep -qE '^\s*linux\s' /mnt/t/boot/grub/grub.cfg || { echo "grub.cfg has no kernel"; exit 1; }
+      if [ -d /sys/firmware/efi ]; then
+        sudo mkdir -p /mnt/e; sudo mount "$(lsblk -rnpo NAME,FSTYPE /dev/vda | awk '$2 == "vfat" {print $1; exit}')" /mnt/e || exit 1
+        sudo find /mnt/e -iname '*.efi'; sudo umount /mnt/e
+        first=$(sudo efibootmgr | sed -n 's/^BootOrder: \([0-9A-F]*\).*/\1/p')
+        sudo efibootmgr | grep "^Boot$first" | grep -i simple
+      else
+        sudo dd if=/dev/vda bs=512 count=1 2>/dev/null | grep -aq GRUB && echo "GRUB is in the boot sector"
+      fi
+    continue_on_failure: true
+  - name: add a report service
+    # The installed system has no login for A-VM, so it reports by itself.
+    script: |
+      sudo tee /mnt/t/usr/local/sbin/install-test-report >/dev/null <<'R'
+      #!/bin/sh
+      for i in $(seq 100); do
+        missing=; for p in openbox tint2 pcmanfm; do pgrep -x -u tester "$p" >/dev/null || missing="$missing $p"; done
+        [ -z "$missing" ] && break; sleep 2
+      done
+      sleep 20
+      { echo; echo "INSTALLED root=$(findmnt -no SOURCE /) missing=[$missing]"
+        systemctl list-units --state=failed --plain --no-legend | sed 's/^/INSTALLED failed: /'
+        echo "INSTALLED state=$(timeout 100 systemctl is-system-running --wait) desktop=$([ -z "$missing" ] && echo yes || echo no) END"; } >/dev/ttyS0
+      R
+      sudo chmod 755 /mnt/t/usr/local/sbin/install-test-report
+      printf '[Unit]\nAfter=display-manager.service\n[Service]\nExecStart=/usr/local/sbin/install-test-report\n' | sudo tee /mnt/t/etc/systemd/system/install-test-report.service >/dev/null
+      sudo mkdir -p /mnt/t/etc/systemd/system/graphical.target.wants
+      sudo ln -sf ../install-test-report.service /mnt/t/etc/systemd/system/graphical.target.wants/
+      sudo umount /mnt/t; sync
+  - name: start the installed system
+    boot: disk
+    timeout_secs: 180
+  - name: the installed system runs
+    serial_matches: "INSTALLED state=running desktop=yes END"
+    timeout_secs: 360
+    continue_on_failure: true
+  - screenshot: installed

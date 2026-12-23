@@ -40,4 +40,5 @@ Start a new session of the agent afterwards.
 - Commands and file transfers wait at most 600 s per tool call.
 - `test_run` returns at once or after `wait_secs`, and `test_wait` waits again. A run goes on in A-VM between calls.
 - Cancelling a tool call in the agent cancels the guest command or the test run. A file transfer cannot be cancelled this way.
+- Cancelling `vm_clone` ends the copy and removes what it made; after 10 minutes the tool does so itself. Taking a snapshot, going back to one and deleting one go on in A-VM to their end, even when the agent stops waiting.
 - Codex and Gemini CLI get a 660 s tool timeout in their entry. If Claude Code ends a call early, raise its `MCP_TOOL_TIMEOUT` or wait in shorter steps (`test_wait` with a smaller `wait_secs`).

@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.dialog.report { width: min(860px, calc(100vw - 32px)); }
+.report-text {
+  height: min(46vh, 480px);
+  resize: vertical;
+  padding: var(--space-3);
+  color: inherit;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  white-space: pre;
+  overflow: auto;
+}
+.report-status { min-height: 1.5em; }

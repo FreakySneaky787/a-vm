@@ -16,10 +16,12 @@
 //! ADR-0025) adds test runs, their targets and steps, settings, and the
 //! disposable VMs of runs (`runs.rs`). Schema v6 records each run
 //! target's environment; schema v7 how each template's guest got the QEMU
-//! Guest Agent (ADR-0020).
+//! Guest Agent (ADR-0020). Schema v10 adds snapshots and half-copied clones
+//! (ADR-0035, `snapshots.rs`).
 
 pub mod layout;
 mod runs;
+mod snapshots;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,7 @@ pub use layout::{
     DataLayout, create_private_dir, default_data_dir, default_runtime_root, is_valid_id,
 };
 pub use runs::{NewRun, NewRunStep, NewRunTarget, RunRecord, RunStepRecord, RunTargetRecord};
+pub use snapshots::{PendingClone, SnapshotRecord, SnapshotState};
 
 /// Migrations in order; migration `i` brings the schema to version `i + 1`.
 const MIGRATIONS: &[&str] = &[
@@ -46,6 +49,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_template_guest_agent.sql"),
     include_str!("../migrations/0008_audit_client_detail.sql"),
     include_str!("../migrations/0009_template_logins.sql"),
+    include_str!("../migrations/0010_snapshots.sql"),
 ];
 
 /// The schema version this build writes and understands.
@@ -189,6 +193,7 @@ fn is_constraint(e: &rusqlite::Error) -> bool {
 /// Writes a VM's configuration (and therefore possibly its name). Shared by
 /// [`Store::update_vm_config`] and the disk transactions.
 fn write_vm_config(conn: &Connection, id: &str, config: &VmConfig) -> Result<()> {
+    snapshots::refuse_clone_name(conn, &config.name)?;
     let changed = conn
         .execute(
             "UPDATE vms SET name = ?2, config_json = ?3, updated_ms = ?4 WHERE id = ?1",
@@ -217,6 +222,81 @@ fn size_value(size_bytes: u64) -> Result<i64> {
         .ok()
         .filter(|s| *s > 0)
         .ok_or_else(|| StorageError::Invalid(format!("disk size {size_bytes} is out of range")))
+}
+
+/// Inserts a disk, on `base` if it is an overlay, within the caller's
+/// transaction. A template named by the base must be ready.
+fn write_disk(
+    tx: &Connection,
+    disk: &NewDisk,
+    base: Option<&OverlayBase>,
+    vm_id: Option<&str>,
+) -> Result<DiskRecord> {
+    if !is_valid_id(&disk.id) {
+        return Err(StorageError::Invalid(format!("disk id {:?}", disk.id)));
+    }
+    let path = path_text(&disk.path)?;
+    let size = size_value(disk.size_bytes)?;
+    let base_path = base.map(|b| path_text(&b.path)).transpose()?;
+    if let Some(b) = base
+        && !(b.sha512.len() == 128 && is_lower_hex(&b.sha512))
+    {
+        return Err(StorageError::Invalid(format!(
+            "base SHA-512 {:?} is not 128 lowercase hex digits",
+            b.sha512
+        )));
+    }
+    let now = now_ms();
+    if let Some(template_id) = base.and_then(|b| b.template_id.as_deref()) {
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM templates WHERE id = ?1",
+                [template_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match state.as_deref() {
+            None => return Err(StorageError::NotFound(format!("template {template_id}"))),
+            Some("ready") => {}
+            Some(other) => {
+                return Err(StorageError::Conflict(format!(
+                    "template {template_id} is {other}, not ready"
+                )));
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO disks (id, vm_id, path, format, size_bytes, base_path, base_sha512,
+                            template_id, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            disk.id,
+            vm_id,
+            path,
+            DISK_FORMAT,
+            size,
+            base_path,
+            base.map(|b| b.sha512.as_str()),
+            base.and_then(|b| b.template_id.as_deref()),
+            now
+        ],
+    )
+    .map_err(|e| {
+        if is_constraint(&e) {
+            StorageError::Conflict(format!("disk {} or its path already exists", disk.id))
+        } else {
+            e.into()
+        }
+    })?;
+    Ok(DiskRecord {
+        id: disk.id.clone(),
+        vm_id: vm_id.map(str::to_owned),
+        path: disk.path.clone(),
+        size_bytes: disk.size_bytes,
+        base: base.map(|b| (b.path.clone(), b.sha512.clone())),
+        template_id: base.and_then(|b| b.template_id.clone()),
+        created_ms: now,
+    })
 }
 
 /// The only image format A-VM stores (schema v1).
@@ -508,6 +588,7 @@ impl Store {
     }
 
     fn insert_vm_of(&mut self, config: &VmConfig, run_id: Option<&str>) -> Result<VmRecord> {
+        snapshots::refuse_clone_name(&self.conn, &config.name)?;
         let now = now_ms();
         let id: String = self
             .conn
@@ -758,76 +839,13 @@ impl Store {
         base: Option<&OverlayBase>,
         attach: Option<(&str, &VmConfig)>,
     ) -> Result<DiskRecord> {
-        if !is_valid_id(&disk.id) {
-            return Err(StorageError::Invalid(format!("disk id {:?}", disk.id)));
-        }
-        let path = path_text(&disk.path)?;
-        let size = size_value(disk.size_bytes)?;
-        let base_path = base.map(|b| path_text(&b.path)).transpose()?;
-        if let Some(b) = base
-            && !(b.sha512.len() == 128 && is_lower_hex(&b.sha512))
-        {
-            return Err(StorageError::Invalid(format!(
-                "base SHA-512 {:?} is not 128 lowercase hex digits",
-                b.sha512
-            )));
-        }
-        let now = now_ms();
         let tx = self.conn.transaction()?;
-        if let Some(template_id) = base.and_then(|b| b.template_id.as_deref()) {
-            let state: Option<String> = tx
-                .query_row(
-                    "SELECT state FROM templates WHERE id = ?1",
-                    [template_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match state.as_deref() {
-                None => return Err(StorageError::NotFound(format!("template {template_id}"))),
-                Some("ready") => {}
-                Some(other) => {
-                    return Err(StorageError::Conflict(format!(
-                        "template {template_id} is {other}, not ready"
-                    )));
-                }
-            }
-        }
         if let Some((vm_id, config)) = attach {
             write_vm_config(&tx, vm_id, config)?;
         }
-        tx.execute(
-            "INSERT INTO disks (id, vm_id, path, format, size_bytes, base_path, base_sha512,
-                                template_id, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                disk.id,
-                attach.map(|(vm, _)| vm),
-                path,
-                DISK_FORMAT,
-                size,
-                base_path,
-                base.map(|b| b.sha512.as_str()),
-                base.and_then(|b| b.template_id.as_deref()),
-                now
-            ],
-        )
-        .map_err(|e| {
-            if is_constraint(&e) {
-                StorageError::Conflict(format!("disk {} or its path already exists", disk.id))
-            } else {
-                e.into()
-            }
-        })?;
+        let record = write_disk(&tx, disk, base, attach.map(|(vm, _)| vm))?;
         tx.commit()?;
-        Ok(DiskRecord {
-            id: disk.id.clone(),
-            vm_id: attach.map(|(vm, _)| vm.to_owned()),
-            path: disk.path.clone(),
-            size_bytes: disk.size_bytes,
-            base: base.map(|b| (b.path.clone(), b.sha512.clone())),
-            template_id: base.and_then(|b| b.template_id.clone()),
-            created_ms: now,
-        })
+        Ok(record)
     }
 
     /// Overlays whose backing image belongs to `template_id`.
@@ -1445,6 +1463,13 @@ impl Store {
         Ok(())
     }
 
+    /// Every stored serial console password, for texts they must not be in.
+    pub fn template_passwords(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT password FROM template_logins")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The serial console password of an ISO template, if it has a login.
     pub fn template_login(&self, id: &str) -> Result<Option<String>> {
         Ok(self
@@ -1573,37 +1598,21 @@ impl Store {
             filter.target,
             limit,
         ];
-        let rows = stmt.query_map(query, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (seq, at_ms, client, action, target, outcome, detail, client_detail) = row?;
-            let client = ClientKind::parse(&client).ok_or_else(|| {
-                StorageError::Corrupt(format!("audit event {seq} has client {client:?}"))
-            })?;
-            Ok(AuditRecord {
-                seq,
-                at_ms,
-                event: AuditEvent {
-                    client,
-                    client_detail,
-                    action,
-                    target,
-                    ok: outcome == "ok",
-                    detail,
-                },
-            })
-        })
-        .collect()
+        audit_rows(&mut stmt, query)
+    }
+
+    /// The last `limit` failed actions and crashes, newest first. A crash
+    /// and a build that `avmd` found unfinished are recorded as events that
+    /// went well: recording them did.
+    pub fn failed_audit(&self, limit: u32) -> Result<Vec<AuditRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at_ms, client, action, target, outcome, detail, client_detail
+             FROM audit_events
+             WHERE outcome <> 'ok'
+                OR action IN ('vm.crashed', 'vm.mark_crashed', 'template.mark_failed')
+             ORDER BY seq DESC LIMIT ?1",
+        )?;
+        audit_rows(&mut stmt, [limit])
     }
 
     /// Direct access for tests in this crate and for later repositories.
@@ -1611,6 +1620,44 @@ impl Store {
     fn conn(&self) -> &Connection {
         &self.conn
     }
+}
+
+/// Reads the rows of an audit query with the columns both of them select.
+fn audit_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<AuditRecord>> {
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (seq, at_ms, client, action, target, outcome, detail, client_detail) = row?;
+        let client = ClientKind::parse(&client).ok_or_else(|| {
+            StorageError::Corrupt(format!("audit event {seq} has client {client:?}"))
+        })?;
+        Ok(AuditRecord {
+            seq,
+            at_ms,
+            event: AuditEvent {
+                client,
+                client_detail,
+                action,
+                target,
+                ok: outcome == "ok",
+                detail,
+            },
+        })
+    })
+    .collect()
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{Ctx, Effect, Notes, Output, Tool, ToolError, input, reference, required, u64_arg};
-use crate::avmd::SideCall;
+use crate::avmd::Next;
 
 pub(super) const EXEC: Tool = Tool {
     name: "guest_exec",
@@ -223,7 +223,7 @@ fn guest_exec(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, To
     let mut err = Cut::new(limit as usize);
     let mut exec_id = String::new();
     let mut cancel_sent = false;
-    let mut on_note = |notes: &mut Notes<'_>, method: &str, p: &Value| -> Option<SideCall> {
+    let mut on_note = |notes: &mut Notes<'_>, method: &str, p: &Value| -> Next {
         match method {
             "guest.exec_started" => {
                 exec_id = p["exec_id"].as_str().unwrap_or_default().to_owned();
@@ -246,9 +246,9 @@ fn guest_exec(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, To
         }
         if !cancel_sent && !exec_id.is_empty() && notes.cancelled() {
             cancel_sent = true;
-            return Some(("guest.cancel".into(), json!({ "exec_id": exec_id })));
+            return Next::Call("guest.cancel".into(), json!({ "exec_id": exec_id }));
         }
-        None
+        Next::Wait
     };
     let result = ctx.call_streaming(
         "guest.exec",
@@ -358,14 +358,14 @@ fn transfer(
     wait: Duration,
     verb: &str,
 ) -> Result<Output, ToolError> {
-    let mut on_note = |notes: &mut Notes<'_>, m: &str, p: &Value| -> Option<SideCall> {
+    let mut on_note = |notes: &mut Notes<'_>, m: &str, p: &Value| -> Next {
         if m == "guest.transfer_progress" {
             notes.progress(&format!(
                 "{verb} {} bytes in {} files after {} s",
                 p["bytes"], p["files"], p["seconds"]
             ));
         }
-        None
+        Next::Wait
     };
     let r = ctx.call_streaming(method, params, wait, &mut on_note)?;
     let mut v = super::pick(

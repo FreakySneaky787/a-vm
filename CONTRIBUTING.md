@@ -4,7 +4,7 @@ Thank you for trying A-VM. Bug reports are the biggest help right now.
 
 ## Bugs and ideas
 
-[Open an issue](https://github.com/FreakySneaky787/a-vm/issues). For a bug, add the output of `avm doctor` and what you did. Vulnerabilities do not belong in a public issue: see [SECURITY.md](SECURITY.md).
+[Open an issue](https://github.com/FreakySneaky787/a-vm/issues). For a bug, say what you did and attach a report: **Settings → Report a problem…** in the application, or `avm report --out report.txt`. It holds versions, host checks and the latest errors; known names and secrets are replaced. Read it before you attach it, because an issue is public. Vulnerabilities do not belong in a public issue: see [SECURITY.md](SECURITY.md).
 
 ## Changes to the code
 

@@ -81,6 +81,25 @@ enum Command {
     Storage,
     /// Check what A-VM needs from this host. Exits with 1 on errors.
     Doctor,
+    /// Write a problem report: versions, checks, failed actions and the end
+    /// of A-VM's log. Known names and secrets are replaced. Read it, then
+    /// attach it to a bug report; A-VM sends nothing. Works without `avmd`.
+    Report {
+        /// Also about this VM, by name or id: its settings, its last error
+        /// and QEMU's log.
+        #[arg(long)]
+        vm: Option<String>,
+        /// Also about this template, by name or id.
+        #[arg(long, conflicts_with = "vm")]
+        template: Option<String>,
+        /// Also what the guest printed on its serial port. It can hold
+        /// anything the system in the VM wrote, passwords included.
+        #[arg(long)]
+        guest_output: bool,
+        /// Write the report to this new file instead of printing it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Open the display of a running VM in a browser: prints a local URL
     /// that works once, for one viewer.
     Console {
@@ -225,7 +244,8 @@ enum VmCommand {
         #[arg(long)]
         hyperv: Option<bool>,
     },
-    /// Delete a stopped VM and, unless --keep-disks, its disks.
+    /// Delete a stopped VM with its snapshots and, unless --keep-disks, its
+    /// disks. A VM with snapshots cannot keep its disks.
     Delete {
         /// VM name or id.
         vm: String,
@@ -235,6 +255,19 @@ enum VmCommand {
         /// Confirm the deletion. Nothing is deleted without it.
         #[arg(long)]
         yes: bool,
+    },
+    /// Snapshots of a VM: save its state while it is off, and go back to it.
+    #[command(subcommand)]
+    Snapshot(SnapshotCommand),
+    /// Copy a stopped VM into a new, independent VM: settings, disk and
+    /// firmware state, but not its snapshots. Inside, both are the same
+    /// system, with the same accounts and passwords. A second Windows needs a
+    /// license of its own. Ctrl+C cancels the copy.
+    Clone {
+        /// The VM to copy, by name or id.
+        vm: String,
+        /// The copy's name.
+        name: String,
     },
     /// Start a VM and wait until it runs.
     Start {
@@ -336,6 +369,48 @@ enum VmCommand {
         /// Return after pressing the power button instead of waiting.
         #[arg(long, conflicts_with = "force")]
         no_wait: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCommand {
+    /// List a VM's snapshots, newest first.
+    List {
+        /// VM name or id.
+        vm: String,
+    },
+    /// Save the state of a stopped VM: its disk, its firmware's variables and
+    /// its TPM. Settings and CD-ROMs are not part of it.
+    Create {
+        /// VM name or id.
+        vm: String,
+        /// The snapshot's name.
+        name: String,
+    },
+    /// Take a stopped VM back to a snapshot. Everything since then is LOST,
+    /// unless --snapshot-first saves the current state. Passwords inside the
+    /// guest are those of that time again.
+    Restore {
+        /// VM name or id.
+        vm: String,
+        /// Snapshot name or id.
+        snapshot: String,
+        /// Take a snapshot of the current state first.
+        #[arg(long)]
+        snapshot_first: bool,
+        /// Confirm that the current state may be lost.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete a snapshot. The VM's current state stays as it is.
+    Delete {
+        /// VM name or id.
+        vm: String,
+        /// Snapshot name or id.
+        snapshot: String,
+        /// Confirm the deletion. Nothing is deleted without it.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1247,23 +1322,96 @@ fn avmd_path() -> Result<PathBuf, String> {
     Ok(dir.join(format!("avmd{}", std::env::consts::EXE_SUFFIX)))
 }
 
-fn connect(args: &Args) -> Result<(Client, bool), String> {
-    let run_dir = match &args.runtime_dir {
+fn run_dir(args: &Args) -> Result<RunDir, String> {
+    match &args.runtime_dir {
         Some(dir) => std::path::absolute(dir).and_then(RunDir::new),
         None => RunDir::from_env(),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+fn connect(args: &Args) -> Result<(Client, bool), String> {
+    connect_to(args, &run_dir(args)?).map_err(|e| e.to_string())
+}
+
+fn connect_to(args: &Args, run_dir: &RunDir) -> Result<(Client, bool), ClientError> {
     if args.no_start {
-        return Client::connect(&run_dir, ClientKind::Cli)
+        return Client::connect(run_dir, ClientKind::Cli)
             .map(|c| (c, false))
-            .map_err(|e| e.to_string());
+            .inspect(warn_of_an_older_avmd);
     }
     let options = StartOptions {
-        avmd: avmd_path()?,
+        avmd: avmd_path().map_err(ClientError::Start)?,
         args: Vec::new(),
         timeout: Duration::from_secs(10),
     };
-    connect_or_start(&run_dir, ClientKind::Cli, &options).map_err(|e| e.to_string())
+    connect_or_start(run_dir, ClientKind::Cli, &options).inspect(warn_of_an_older_avmd)
+}
+
+/// On stderr, so that the output stays what scripts expect.
+fn warn_of_an_older_avmd((client, _): &(Client, bool)) {
+    if let Some(note) = client.older_avmd_note() {
+        eprintln!("warning: {note}");
+    }
+}
+
+/// `avm report`: the report `avmd` makes, or a reduced one with the reason
+/// when `avmd` gives no answer. It is always one the user can attach.
+fn report(args: &Args, params: Value, out: Option<&Path>) -> Result<(), String> {
+    use avm_ipc::report as parts;
+    let out = out.map(absolute).transpose()?;
+    if let Some(file) = &out
+        && file.exists()
+    {
+        return Err(format!("{} exists; choose a new file", file.display()));
+    }
+    let run_dir = run_dir(args);
+    let answer = match &run_dir {
+        Ok(run_dir) => connect_to(args, run_dir).and_then(|(mut client, _)| {
+            let patience = call_timeout(parts::METHOD).unwrap_or(avm_ipc::client::CALL_TIMEOUT);
+            client.call_with_timeout(parts::METHOD, params, patience)
+        }),
+        Err(e) => Err(ClientError::Start(e.clone())),
+    };
+    let (text, complete) = match answer {
+        Ok(result) => (result["text"].as_str().unwrap_or_default().to_owned(), true),
+        Err(e) if parts::without_answer(&e) => {
+            (parts::reduced(run_dir.as_ref().ok(), &e.to_string()), false)
+        }
+        Err(e) => return Err(describe(e)),
+    };
+    let text = parts::with_versions(&[format!("avm {}", env!("CARGO_PKG_VERSION"))], &text);
+    let mut result = json!({ "complete": complete });
+    match &out {
+        Some(file) => {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(file)
+                .and_then(|mut f| f.write_all(text.as_bytes()))
+                .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+            result["file"] = json!(file);
+        }
+        None => result["text"] = json!(text),
+    }
+    if args.json {
+        println!("{result:#}");
+        return Ok(());
+    }
+    match &out {
+        Some(file) => println!(
+            "wrote {}; read it before you give it to anyone",
+            file.display()
+        ),
+        None => print!("{text}"),
+    }
+    if !complete {
+        eprintln!(
+            "avm: avmd gave no answer; the report has the reason and what can be read without it"
+        );
+    }
+    Ok(())
 }
 
 thread_local! {
@@ -1580,7 +1728,7 @@ fn vm_call(cmd: &VmCommand) -> Result<Call, String> {
                     if *keep_disks {
                         " (its disks are kept)"
                     } else {
-                        " and its disks"
+                        ", its disks and its snapshots"
                     }
                 ));
             }
@@ -1590,6 +1738,8 @@ fn vm_call(cmd: &VmCommand) -> Result<Call, String> {
                 print: output::vm_deleted,
             }
         }
+        VmCommand::Snapshot(cmd) => snapshot_call(cmd)?,
+        VmCommand::Clone { .. } => unreachable!("`vm clone` is handled in run"),
         VmCommand::Start { vm } => Call {
             method: "vm.start",
             params: json!({ "vm": vm }),
@@ -2027,6 +2177,7 @@ fn run(args: &Args) -> Result<(), String> {
             force_after_timeout,
             no_wait,
         }) => return stop(args, vm, *timeout, *force_after_timeout, *no_wait),
+        Command::Vm(VmCommand::Clone { vm, name }) => return clone_vm(args, vm, name),
         Command::Events => return events(args),
         Command::Runtime(RuntimeCommand::Install { id }) => {
             return runtime_install(args, id.as_deref());
@@ -2036,6 +2187,15 @@ fn run(args: &Args) -> Result<(), String> {
             | McpCommand::Uninstall { .. }
             | McpCommand::Config { .. }),
         ) => return mcp_setup(args, cmd),
+        Command::Report {
+            vm,
+            template,
+            guest_output,
+            out,
+        } => {
+            let params = json!({ "vm": vm, "template": template, "guest_output": guest_output });
+            return report(args, params, out.as_deref());
+        }
         Command::Test(TestCommand::Schema { out }) => return schema(args, out.as_deref()),
         Command::Test(TestCommand::Fmt { file, write }) => return fmt_suite(args, file, *write),
         Command::Test(TestCommand::Init {
@@ -2167,7 +2327,7 @@ fn run(args: &Args) -> Result<(), String> {
                 print: output::audit,
             })
         }
-        Command::Version | Command::Ping | Command::Events => None,
+        Command::Version | Command::Ping | Command::Events | Command::Report { .. } => None,
     };
     let (mut client, started) = connect(args)?;
     if let Some(call) = call {
@@ -2254,7 +2414,8 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::Doctor
         | Command::Console { .. }
         | Command::Audit { .. }
-        | Command::Events => {}
+        | Command::Events
+        | Command::Report { .. } => {}
     }
     Ok(())
 }
@@ -2537,6 +2698,84 @@ fn test_run(args: &Args) -> Result<ExitCode, String> {
         Some("failed") => ExitCode::from(1),
         _ => ExitCode::from(2),
     })
+}
+
+fn snapshot_call(cmd: &SnapshotCommand) -> Result<Call, String> {
+    Ok(match cmd {
+        SnapshotCommand::List { vm } => Call {
+            method: "snapshot.list",
+            params: json!({ "vm": vm }),
+            print: output::snapshot_list,
+        },
+        SnapshotCommand::Create { vm, name } => Call {
+            method: "snapshot.create",
+            params: json!({ "vm": vm, "name": name }),
+            print: output::vm_detail,
+        },
+        SnapshotCommand::Restore {
+            vm,
+            snapshot,
+            snapshot_first,
+            yes,
+        } => {
+            // With --snapshot-first nothing is lost.
+            if !yes && !snapshot_first {
+                return Err(format!(
+                    "this takes VM {vm:?} back to {snapshot:?}, and everything since then is \
+                     lost; pass --snapshot-first to save the current state, or --yes to confirm"
+                ));
+            }
+            Call {
+                method: "snapshot.restore",
+                params: json!({
+                    "vm": vm, "snapshot": snapshot, "snapshot_first": snapshot_first
+                }),
+                print: output::vm_detail,
+            }
+        }
+        SnapshotCommand::Delete { vm, snapshot, yes } => {
+            if !yes {
+                return Err(format!(
+                    "this deletes snapshot {snapshot:?} of VM {vm:?}; pass --yes to confirm"
+                ));
+            }
+            Call {
+                method: "snapshot.delete",
+                params: json!({ "vm": vm, "snapshot": snapshot }),
+                print: output::vm_detail,
+            }
+        }
+    })
+}
+
+/// `avm vm clone`: follows the copy. Ending `avm` cancels it.
+fn clone_vm(args: &Args, vm: &str, name: &str) -> Result<(), String> {
+    let (mut client, _) = connect(args)?;
+    let json = args.json;
+    let mut last = 0;
+    let done = client
+        .call_streaming(
+            "vm.clone",
+            json!({ "vm": vm, "name": name }),
+            RUN_SILENCE,
+            &mut |n| {
+                if n.method != "vm.clone_progress" || json {
+                    return;
+                }
+                let percent = n.params["percent"].as_f64().unwrap_or(0.0) as u64;
+                if percent >= last + 10 {
+                    eprintln!("copied {percent} %");
+                    last = percent;
+                }
+            },
+        )
+        .map_err(describe)?;
+    if json {
+        println!("{done:#}");
+    } else {
+        output::vm_detail(&done);
+    }
+    Ok(())
 }
 
 /// `avm runtime install`: says what it installs, then follows the progress.
@@ -2860,6 +3099,29 @@ mod tests {
             yes: false,
         };
         assert!(vm_call(&delete).is_err());
+        let back = |snapshot_first, yes| {
+            snapshot_call(&SnapshotCommand::Restore {
+                vm: "t".into(),
+                snapshot: "s".into(),
+                snapshot_first,
+                yes,
+            })
+        };
+        assert!(
+            back(false, false)
+                .err()
+                .unwrap()
+                .contains("--snapshot-first")
+        );
+        // Nothing is lost when the current state is saved.
+        assert_eq!(back(true, false).unwrap().params["snapshot_first"], true);
+        assert_eq!(back(false, true).unwrap().params["snapshot_first"], false);
+        let delete = SnapshotCommand::Delete {
+            vm: "t".into(),
+            snapshot: "s".into(),
+            yes: false,
+        };
+        assert!(snapshot_call(&delete).is_err());
         let delete = DiskCommand::Delete {
             disk: "abcd".into(),
             yes: false,

@@ -325,6 +325,7 @@ impl Controller {
         id: Option<&str>,
         on_progress: &mut dyn FnMut(InstallProgress) -> bool,
     ) -> Result<RuntimeInstalled> {
+        let _copying = self.live.copying();
         let picked =
             crate::access::user_only(client, "runtime.install").and_then(|()| self.pick_entry(id));
         let target_ref = match &picked {

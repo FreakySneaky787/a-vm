@@ -2,6 +2,7 @@
 
 //! Client side: connect, handshake, call; start `avmd` on demand.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
@@ -15,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::framing::{read_server_message, write_message};
 use crate::protocol::{
-    AgentInfo, HANDSHAKE_METHOD, HandshakeParams, HandshakeResult, Notification, Request, Response,
-    RpcError, protocol_version,
+    AgentInfo, HANDSHAKE_METHOD, HandshakeParams, HandshakeResult, Notification, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, Request, Response, RpcError, codes, parse_protocol_version, protocol_version,
 };
 use crate::rundir::RunDir;
 use crate::token::Token;
@@ -32,12 +33,19 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn call_timeout(method: &str) -> Option<Duration> {
     match method {
         "media.add" | "media.verify" | "vm.import" => Some(Duration::from_secs(4 * 3600)),
+        // Seconds as a rule; a large disk on a slow drive takes longer, and
+        // `avmd` does not end it half-way. `vm.clone` reports its progress.
+        "snapshot.create" | "snapshot.restore" | "snapshot.delete" | "vm.clone" => {
+            Some(Duration::from_secs(4 * 3600))
+        }
         // At most an hour of waiting, plus the last probe.
         "vm.wait_ready" => Some(Duration::from_secs(3600 + 60)),
         // At most 30 minutes of waiting, plus setting it.
         "guest.set_password" => Some(Duration::from_secs(1800 + 120)),
         // The longest transfer timeout, plus a margin.
         "guest.upload" | "guest.download" => Some(Duration::from_secs(24 * 3600 + 60)),
+        // The host's checks get a minute of it.
+        "support.report" => Some(Duration::from_secs(120)),
         // Verifying a runtime hashes its code; `doctor` may also start the
         // WHPX probe VM.
         "runtime.verify" | "runtime.select" | "runtime.rollback" | "doctor" => {
@@ -181,6 +189,26 @@ impl Client {
         &self.server
     }
 
+    /// The version of the `avmd` behind this connection if it is older than
+    /// this program. After an upgrade, the old one runs on while a VM, a
+    /// window or an agent keeps it busy, and new clients get to it too.
+    pub fn older_avmd(&self) -> Option<&str> {
+        is_older(&self.server.protocol, &self.server.server_version)
+            .then_some(self.server.server_version.as_str())
+    }
+
+    /// The same with what the user can do about it.
+    pub fn older_avmd_note(&self) -> Option<String> {
+        self.older_avmd().map(|version| {
+            format!(
+                "avmd {version} is still running. It is older than this program, so new functions \
+                 fail. Open the new A-VM window and end it there. Or stop your VMs, let test \
+                 runs and template builds end, close every A-VM window and coding agent, and \
+                 wait 5 minutes; then the new one starts"
+            )
+        })
+    }
+
     /// Sends one request and waits for its response.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
         self.call_inner(method, params, None)
@@ -215,7 +243,16 @@ impl Client {
             break serde_json::from_str::<Response>(&line)
                 .map_err(|e| ClientError::Protocol(format!("{e}: {line}")))?;
         };
-        if let Some(err) = response.error {
+        if let Some(mut err) = response.error {
+            // It may not know the method, a parameter or a suite's schema.
+            if matches!(err.code, codes::METHOD_NOT_FOUND | codes::INVALID_PARAMS)
+                && let Some(version) = self.older_avmd()
+            {
+                err.message = format!(
+                    "{} (avmd {version} is still running; it is older than this program)",
+                    err.message
+                );
+            }
             return Err(ClientError::Rpc(err));
         }
         if response.id != Some(id) {
@@ -292,6 +329,22 @@ impl Client {
         read_server_message(&mut self.reader)
             .map_err(ClientError::Io)?
             .ok_or_else(|| ClientError::Io(io::ErrorKind::UnexpectedEof.into()))
+    }
+
+    /// Whether the connection still stands: `avmd` has not closed it, nor
+    /// has it ended. For a connection that is kept between calls, because a
+    /// call on a dead one fails although a new `avmd` may be there.
+    pub fn is_alive(&mut self) -> bool {
+        if self.reader.get_ref().set_nonblocking(true).is_err() {
+            return false;
+        }
+        let alive = match self.reader.fill_buf() {
+            // Closed by `avmd`.
+            Ok([]) => false,
+            Ok(_) => true,
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+        };
+        alive && self.reader.get_ref().set_nonblocking(false).is_ok()
     }
 
     /// The next notification from `avmd`, waiting at most `wait`. `Ok(None)`
@@ -463,9 +516,70 @@ fn detach(command: &mut Command) {
     }
 }
 
+/// Whether an `avmd` that speaks `protocol` is older than this program; with
+/// the same protocol, its version decides.
+fn is_older(protocol: &str, version: &str) -> bool {
+    let ours = (PROTOCOL_MAJOR, PROTOCOL_MINOR);
+    match parse_protocol_version(protocol).map(|p| p.cmp(&ours)) {
+        Some(Ordering::Equal) => {
+            release_order(version, env!("CARGO_PKG_VERSION")) == Ordering::Less
+        }
+        Some(order) => order == Ordering::Less,
+        None => false,
+    }
+}
+
+/// Orders two of A-VM's versions, `1.2.3` or `1.2.3-alpha.4`.
+pub fn release_order(a: &str, b: &str) -> Ordering {
+    fn parts(version: &str) -> (Vec<u64>, bool, Vec<(u64, &str)>) {
+        let (core, pre) = version.split_once('-').unwrap_or((version, ""));
+        let numbers = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+        let pre_parts = pre
+            .split('.')
+            .map(|p| p.parse().map_or((0, p), |n| (n, "")))
+            .collect();
+        // A release comes after its pre-releases.
+        (numbers, pre.is_empty(), pre_parts)
+    }
+    parts(a).cmp(&parts(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_avmd_is_known_by_its_protocol() {
+        let (minor, ours) = (PROTOCOL_MINOR, env!("CARGO_PKG_VERSION"));
+        assert!(is_older(&format!("{PROTOCOL_MAJOR}.{}", minor - 1), ours));
+        assert!(is_older(&protocol_version(), "0.0.9"));
+        for (protocol, version) in [
+            (protocol_version(), ours),
+            (protocol_version(), "999.0.0"),
+            (format!("{PROTOCOL_MAJOR}.{}", minor + 1), "0.0.9"),
+            (String::new(), ours),
+        ] {
+            assert!(!is_older(&protocol, version), "{protocol} {version}");
+        }
+    }
+
+    #[test]
+    fn releases_are_ordered() {
+        let sorted = [
+            "0.1.0-alpha.1",
+            "0.1.0-alpha.2",
+            "0.1.0-alpha.10",
+            "0.1.0-beta.1",
+            "0.1.0",
+            "0.1.1",
+            "0.2.0-alpha.1",
+            "0.10.0",
+        ];
+        for pair in sorted.windows(2) {
+            assert_eq!(release_order(pair[0], pair[1]), Ordering::Less, "{pair:?}");
+            assert_eq!(release_order(pair[0], pair[0]), Ordering::Equal);
+        }
+    }
 
     #[test]
     fn permission_denied_is_not_a_reason_to_start() {

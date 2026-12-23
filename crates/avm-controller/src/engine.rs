@@ -45,6 +45,9 @@ pub const MAX_RUN_LIST: u32 = 500;
 pub const MIN_RUN_PREFIX: usize = 4;
 /// How long a run's VM gets to power off before it is forced.
 const STOP_TIMEOUT_SECS: u32 = 60;
+/// How long a live system may take to turn itself off in a `boot: disk`
+/// step before its power is cut.
+const LIVE_OFF_SECS: u32 = if cfg!(test) { 2 } else { STOP_TIMEOUT_SECS };
 /// Readiness is checked in slices this long, so a cancel is seen quickly.
 const READY_SLICE_SECS: u64 = 10;
 /// How often a serial wait reads the VM's serial log.
@@ -950,6 +953,7 @@ impl RunWork {
             max_artifact_bytes,
             session: None,
             serial_login: false,
+            from_disk: false,
         };
         let outcome = run_target(&plan, &mut driver, &mut observer);
         if let Some(session) = driver.session.take() {
@@ -1075,6 +1079,8 @@ struct TargetDriver<'a> {
     /// Whether this target has a serial console login: then everything in
     /// the guest goes over `session`, never over SSH.
     serial_login: bool,
+    /// An ISO target that a `boot: disk` step started from its disk.
+    from_disk: bool,
 }
 
 impl TargetDriver<'_> {
@@ -1086,8 +1092,12 @@ impl TargetDriver<'_> {
         rx.recv_timeout(crate::lifecycle::COMMAND_TIMEOUT).ok()
     }
 
-    /// Fails a wait once the guest rebooted since `boot`.
+    /// Fails a wait once the live ISO rebooted since `boot`. A system
+    /// started from the disk has no session to lose and may reboot.
     fn rebooted_since(&self, boot: Option<u32>) -> Option<String> {
+        if self.from_disk {
+            return None;
+        }
         match (boot, self.boots()) {
             (Some(was), Some(now)) if now != was => Some(crate::serialshell::REBOOTED.to_owned()),
             _ => None,
@@ -1419,12 +1429,17 @@ impl TargetDriver<'_> {
     /// goes: `serial.log`, and `console.log` of the serial console login
     /// (passwords already replaced). A missing log is not an error.
     fn keep_serial_log(&self) {
-        if !matches!(self.live_iso(), Ok(Some(_))) {
+        if !self.from_disk && !matches!(self.live_iso(), Ok(Some(_))) {
             return;
         }
+        self.copy_serial_logs("serial.log", "console.log");
+    }
+
+    /// Copies the VM's serial logs to the artifacts under these names.
+    fn copy_serial_logs(&self, serial_name: &str, console_name: &str) {
         let Ok(from) = self.serial_log() else { return };
         let console = from.with_file_name(avm_vm::serialline::CONSOLE_LOG);
-        for (from, name) in [(from, "serial.log"), (console, "console.log")] {
+        for (from, name) in [(from, serial_name), (console, console_name)] {
             if !from.is_file() {
                 continue;
             }
@@ -1499,8 +1514,121 @@ impl TargetDriver<'_> {
         }
     }
 
+    /// Turns the live system off, takes the ISO out and starts the VM from
+    /// its disk (`boot: disk`).
+    fn boot_from_disk(
+        &mut self,
+        timeout_secs: u32,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> std::result::Result<ExecDone, String> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(timeout_secs.into());
+        let done = |exit_code: Option<i32>| ExecDone {
+            exit_code,
+            timed_out: exit_code.is_none(),
+            seconds: started.elapsed().as_secs_f64(),
+        };
+        let vm = self.vm()?.to_owned();
+        let mut config = self.ctl.show_vm(&vm).map_err(|e| e.to_string())?.config;
+        if config.live_iso.is_none() {
+            return Err("the VM does not run from an ISO".into());
+        }
+
+        // The power may go off hard below: what the installer wrote has to
+        // be on the disk by then.
+        if self.serial_login {
+            let sync = avm_guest::serialshell::ShellCommand {
+                argv: Some(vec!["sync".into()]),
+                ..avm_guest::serialshell::ShellCommand::default()
+            };
+            let synced = self.exec_in_session(&sync, timeout_secs, output)?;
+            if synced.timed_out || synced.exit_code != Some(0) {
+                return Ok(ExecDone {
+                    seconds: started.elapsed().as_secs_f64(),
+                    ..synced
+                });
+            }
+        }
+        if let Some(session) = self.session.take() {
+            session.close();
+        }
+
+        let boot = self.boots();
+        let request = ShutdownVm {
+            vm: vm.clone(),
+            // Forced off below, at LIVE_OFF_SECS.
+            timeout_secs: LIVE_OFF_SECS + 60,
+            force_after_timeout: false,
+        };
+        let mut force = self
+            .ctl
+            .shutdown_vm_as(self.client, self.actor(), &request)
+            .err()
+            .map(|e| format!("did not take the power button ({e})"));
+        let pressed = Instant::now();
+        let mut forced = None;
+        while self.vm_state()?.is_active() {
+            if self.is_cancelled() {
+                return Err("the command was cancelled".into());
+            }
+            if Instant::now() >= deadline {
+                return Ok(done(None));
+            }
+            if force.is_none() && matches!((boot, self.boots()), (Some(a), Some(b)) if a != b) {
+                force = Some("rebooted instead of turning itself off".into());
+            }
+            if force.is_none() && pressed.elapsed() >= Duration::from_secs(LIVE_OFF_SECS.into()) {
+                force = Some(format!("did not turn itself off within {LIVE_OFF_SECS} s"));
+            }
+            if let Some(why) = force.as_ref().filter(|_| forced.is_none()) {
+                if let Err(e) = self.ctl.force_stop_vm_as(self.client, self.actor(), &vm)
+                    && self.vm_state()?.is_active()
+                {
+                    return Err(e.to_string());
+                }
+                forced = Some(why.clone());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if self.vm_state()? == VmState::Crashed {
+            return Err("the VM crashed while it was turned off".into());
+        }
+        let how = match forced {
+            Some(why) => format!("the live system {why}; its power was cut"),
+            None => "the live system turned itself off".to_owned(),
+        };
+        output(Stream::Stdout, format!("A-VM: {how}\n").as_bytes());
+
+        // Neither log may be kept a second time as the installed system's.
+        self.copy_serial_logs("serial-live.log", "console-live.log");
+        let serial = self.serial_log()?;
+        let _ = std::fs::remove_file(serial.with_file_name(avm_vm::serialline::CONSOLE_LOG));
+        let _ = std::fs::remove_file(serial);
+        if self.is_cancelled() {
+            return Err("the command was cancelled".into());
+        }
+
+        config.boot = avm_domain::BootDevice::Disk;
+        config.cdroms.clear();
+        config.live_iso = None;
+        self.ctl
+            .store()
+            .update_vm_config(&vm, &config)
+            .map_err(|e| e.to_string())?;
+        self.from_disk = true;
+        self.serial_login = false;
+        self.ctl
+            .start_vm_as(self.client, self.actor(), &vm)
+            .map_err(|e| format!("starting the VM from its disk: {e}"))?;
+        output(
+            Stream::Stdout,
+            b"A-VM: took the ISO out and started the VM from its disk\n",
+        );
+        Ok(done(Some(0)))
+    }
+
     /// Runs a step that acts on the VM, not in the guest: serial waits,
-    /// screenshots and keys.
+    /// screenshots, keys and the start from the disk.
     fn exec_on_vm(
         &mut self,
         step: &PlannedStep,
@@ -1623,6 +1751,7 @@ impl TargetDriver<'_> {
                 }
                 Ok(done(Some(0), false))
             }
+            Command::BootDisk => self.boot_from_disk(timeout_secs, output),
             other => Err(format!("not a step on the VM: {other:?}")),
         }
     }
@@ -1930,7 +2059,7 @@ impl RunDriver for TargetDriver<'_> {
         }
         let vm = self.vm()?.to_owned();
         if !keep {
-            // Deleted next: its disk does not need a clean shutdown.
+            // Deleted next: the guest need not shut down.
             if let Err(e) = self.ctl.force_stop_vm_as(self.client, self.actor(), &vm)
                 && self.vm_state()?.is_active()
             {

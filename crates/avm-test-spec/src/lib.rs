@@ -18,14 +18,14 @@ mod schema;
 mod starter;
 
 pub use check::{
-    MAX_ARTIFACTS, MAX_COMMAND_BYTES, MAX_NAME_CHARS, MAX_STEPS, MAX_TARGETS, SpecIssue, check,
-    check_targets, compile_pattern, is_env_name,
+    MAX_ARTIFACTS, MAX_COMMAND_BYTES, MAX_NAME_CHARS, MAX_STEPS, MAX_TARGETS,
+    MIN_BOOT_TIMEOUT_SECS, SpecIssue, check, check_targets, compile_pattern, is_env_name,
 };
 pub use detect::{DETECT_READS, Detection, FolderView, detect};
 pub use model::{
-    Artifact, DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_STEP_TIMEOUT_SECS, EnvValue, ExitCodes, Expect,
-    Family, MAX_TIMEOUT_SECS, MIN_SCHEMA_VERSION, OutputExpect, Project, SCHEMA_VERSION, Shell,
-    Step, Suite, Target,
+    Artifact, BootFrom, DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_STEP_TIMEOUT_SECS, EnvValue, ExitCodes,
+    Expect, Family, MAX_TIMEOUT_SECS, MIN_SCHEMA_VERSION, OutputExpect, Project, SCHEMA_VERSION,
+    Shell, Step, Suite, Target,
 };
 pub use schema::{SCHEMA_ID, json_schema};
 pub use starter::starter;

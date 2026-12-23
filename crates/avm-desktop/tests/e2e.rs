@@ -197,6 +197,116 @@ fn dashboard_shows_host_vms_and_runs() {
     stop(driver);
 }
 
+/// The usual upgrade: the old window is closed, its `avmd` still runs, and
+/// the new application opens. It says so, and once the old `avmd` is gone
+/// the new one takes over the same data.
+#[test]
+#[ignore = "needs the built application, tauri-driver, AVM_TEST_OLD_RELEASE and AVM_TEST_QEMU_DIR (docs/DESKTOP.md)"]
+fn an_avmd_of_an_older_release_is_named_and_replaced() {
+    let Some(setup) = setup() else { return };
+    let Some(old) = std::env::var_os("AVM_TEST_OLD_RELEASE") else {
+        eprintln!("skipped: AVM_TEST_OLD_RELEASE is not set");
+        return;
+    };
+    let Some(qemu) = std::env::var_os("AVM_TEST_QEMU_DIR") else {
+        eprintln!("skipped: AVM_TEST_QEMU_DIR is not set");
+        return;
+    };
+    let scratch = Scratch::new("dup");
+    let run = RunDir::new(scratch.run_dir()).expect("scratch runtime dir");
+    let program = Path::new(&old).join(format!("avmd{}", std::env::consts::EXE_SUFFIX));
+    let mut avmd = std::process::Command::new(&program)
+        .arg("--runtime-dir")
+        .arg(scratch.run_dir())
+        .arg("--data-dir")
+        .arg(scratch.data_dir())
+        .env("AVM_QEMU_DIR", &qemu)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the old avmd");
+    let mut client = None;
+    wait_until(Duration::from_secs(10), "the old avmd", || {
+        client = Client::connect(&run, ClientKind::Cli).ok();
+        client.is_some()
+    });
+    let mut client = client.unwrap();
+    let version = client.server().server_version.clone();
+    client
+        .call(
+            "vm.create",
+            json!({"name": "kept", "firmware": "bios", "disk_size_bytes": 64 << 20}),
+        )
+        .unwrap();
+    client
+        .call_with_timeout("vm.start", json!({"vm": "kept"}), Duration::from_secs(120))
+        .unwrap();
+
+    let run_dir = scratch.run_dir();
+    // The window's own environment names another place, as after a double
+    // click when the old avmd came from a shell. The data must stay.
+    let elsewhere = scratch.root.join("elsewhere");
+    let env: [(&str, &OsStr); 3] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", elsewhere.as_os_str()),
+        ("AVM_QEMU_DIR", qemu.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    let banner = session.wait_for(".banner[role=status]", Duration::from_secs(30));
+    let text = session.text(&banner);
+    assert!(
+        text.contains(&format!("avmd {version} is still running")),
+        "{text}"
+    );
+    wait_for_row(&session, "kept");
+    // Its answers lack what this window knows; the details open all the same.
+    open_view(&session, "Virtual machines");
+    click_vm_row(&session, "kept", "running");
+    session.wait_for("[data-testid=vm-detail-state]", Duration::from_secs(10));
+
+    // It is not ended under a running VM.
+    let end = || {
+        session.click(&button(&session, "End the old avmd…"));
+        session.click(&dialog_button(&session, "End it and continue"));
+        wait_for_no_dialog(&session);
+    };
+    end();
+    let toast = session.wait_for(".toast-description", Duration::from_secs(20));
+    let said = session.text(&toast);
+    assert!(said.contains("still busy: 1 virtual machine"), "{said}");
+    dismiss_toasts(&session);
+    let shown = client.call("vm.show", json!({"vm": "kept"})).unwrap();
+    assert_eq!(shown["state"], "running");
+    client.call("vm.force_stop", json!({"vm": "kept"})).unwrap();
+    drop(client);
+    wait_for_vm_row(&session, "kept", "stopped");
+    end();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.find(".banner:not(.notice)").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "a banner stays:\n{}\n{}",
+            session.source(),
+            std::fs::read_to_string(run.log()).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let client = Client::connect(&run, ClientKind::Cli).expect("the new avmd");
+    assert_eq!(client.older_avmd(), None);
+    drop(client);
+    assert!(!elsewhere.exists(), "the new avmd left the user's data");
+    // It was ended, not only left alone.
+    wait_until(Duration::from_secs(5), "the old avmd's end", || {
+        avmd.try_wait().unwrap().is_some()
+    });
+    wait_for_vm_row(&session, "kept", "stopped");
+    let _ = session.wait_for("#snapshots-title", Duration::from_secs(10));
+    drop(session);
+    stop(driver);
+}
+
 /// The WebDriver client itself: a search for several elements works while the
 /// page keeps replacing them, as React does with a list that reloads.
 /// WebKitWebDriver answers such a search with "stale element reference".
@@ -269,6 +379,81 @@ fn theme_can_be_switched() {
         };
         assert_eq!(bg.as_str().map(str::trim), Some(expected), "{bg}");
     }
+    drop(session);
+    stop(driver);
+}
+
+/// The releases come from a file: a test asks nobody.
+#[test]
+#[ignore = "needs the built application and tauri-driver (docs/DESKTOP.md)"]
+fn a_new_version_is_announced_only_after_a_yes() {
+    let Some(setup) = setup() else { return };
+    let scratch = Scratch::new("upn");
+    let run_dir = scratch.run_dir();
+    let data_dir = scratch.data_dir();
+    let releases = scratch.root.join("releases.json");
+    std::fs::write(
+        &releases,
+        r#"[{"tag_name": "v999.0.0-alpha.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.0.1", "draft": false, "prerelease": false}]"#,
+    )
+    .unwrap();
+    let env: [(&str, &OsStr); 3] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", data_dir.as_os_str()),
+        ("AVM_RELEASES_FILE", releases.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+    // As at the first start, also where the webview keeps its storage.
+    let again = || {
+        session.execute("location.reload()");
+        session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+    };
+    let forget = "localStorage.removeItem('avm.updates'); \
+                  localStorage.removeItem('avm.updates.hidden')";
+    session.execute(forget);
+    again();
+
+    let notice = |part: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = session
+                .execute("return document.querySelector('.notice')?.textContent ?? ''")
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if text.contains(part) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{part:?} is not in {text:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    notice("Should A-VM tell you");
+    session.click(&button(&session, "Yes, tell me"));
+    notice("A-VM 999.0.0-alpha.1 is available.");
+
+    // The answer outlives the window's page, and so does hiding the notice.
+    again();
+    notice("A-VM 999.0.0-alpha.1 is available.");
+    session.click(&button(&session, "Hide this version"));
+    again();
+    open_view(&session, "Settings");
+    let found = "return document.querySelector('[data-testid=updates-result]').textContent";
+    wait_until(Duration::from_secs(20), "the settings' answer", || {
+        session.execute(found) == "A-VM 999.0.0-alpha.1 is available."
+    });
+    assert_eq!(
+        session.execute("return document.querySelector('.notice') === null"),
+        true
+    );
+    assert_eq!(
+        session.execute("return document.querySelector('input[name=updates]').checked"),
+        true
+    );
+    session.execute(forget);
     drop(session);
     stop(driver);
 }
@@ -594,6 +779,84 @@ fn vms_can_be_edited_and_deleted() {
     stop(driver);
 }
 
+/// The text of the report dialog once it has `part`.
+fn wait_for_report(session: &Session, part: &str) -> String {
+    let mut text = String::new();
+    wait_until(Duration::from_secs(60), part, || {
+        let value = session
+            .execute("return document.querySelector('[data-testid=report-text]')?.value ?? ''");
+        text = value.as_str().unwrap_or_default().to_owned();
+        text.contains(part)
+    });
+    text
+}
+
+#[test]
+#[ignore = "needs the built application and tauri-driver (docs/DESKTOP.md)"]
+fn a_problem_report_is_read_and_saved() {
+    let Some(setup) = setup() else { return };
+    let scratch = Scratch::new("dpr");
+    let run_dir = scratch.run_dir();
+    let data_dir = scratch.data_dir();
+    let env: [(&str, &OsStr); 2] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", data_dir.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+    let run = RunDir::new(scratch.run_dir()).expect("scratch runtime dir");
+    let mut client = Client::connect(&run, ClientKind::Cli).expect("avmd");
+    client
+        .call(
+            "vm.create",
+            json!({"name": "customer", "guest_os": "linux"}),
+        )
+        .expect("vm.create");
+    client
+        .call("vm.start", json!({"vm": "old-customer"}))
+        .expect_err("there is no such VM");
+
+    // About the VM whose details are open. No name is in the text.
+    open_view(&session, "Virtual machines");
+    click_vm_row(&session, "customer", "stopped");
+    session.click(&button(&session, "Report a problem…"));
+    let text = wait_for_report(&session, "About vm-1");
+    for part in [
+        "avm-desktop ",
+        "web view ",
+        "protocol 1.",
+        "no VM named \"<name>\"",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in:\n{text}");
+    }
+    assert!(!text.contains("customer"), "{text}");
+    session.click(&dialog_button(&session, "Close"));
+    wait_for_no_dialog(&session);
+
+    // About the computer, with the page's last crash. The native save
+    // dialog cannot be driven, so the file is written by its command.
+    let file = scratch.run_dir().join("report.txt");
+    let failed = session.execute_async(&format!(
+        "const done = arguments[arguments.length - 1];
+         window.__TAURI_INTERNALS__.invoke('note_crash', {{ message: 'The page failed: planted' }})
+           .then(() => window.__TAURI_INTERNALS__.invoke('save_report', {{ path: {}, text: 'saved' }}))
+           .then(() => done(null), (e) => done(String(e)));",
+        json!(file)
+    ));
+    assert_eq!(failed, serde_json::Value::Null);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved");
+    open_view(&session, "Settings");
+    session.click(&button(&session, "Report a problem…"));
+    let text = wait_for_report(&session, "The page failed: planted");
+    assert!(!text.contains("About vm-1"), "{text}");
+    session.click(&dialog_button(&session, "Close"));
+    wait_for_no_dialog(&session);
+    drop(client);
+    drop(session);
+    stop(driver);
+}
+
 #[test]
 #[ignore = "needs the built application and tauri-driver (docs/DESKTOP.md)"]
 fn settings_change_a_ceiling_and_free_storage() {
@@ -748,6 +1011,125 @@ fn vm_lifecycle_through_the_window() {
         .expect("the dialog's Force stop button");
     session.click(&confirm);
     wait_for_vm_row(&session, "e2e3", "stopped");
+    drop(session);
+    stop(driver);
+}
+
+/// The dialog's enabled button `label`.
+fn dialog_button(session: &Session, label: &str) -> webdriver::Element {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(b) = session
+            .find_all(".dialog button:not([disabled])")
+            .into_iter()
+            .find(|b| session.text(b) == label)
+        {
+            return b;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no enabled button {label} in a dialog; page:\n{}",
+            session.source()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_no_dialog(session: &Session) {
+    wait_until(Duration::from_secs(30), "the dialog has closed", || {
+        session.find(".dialog").is_none()
+    });
+}
+
+/// Snapshots and a clone in the VMs view: take one, go back (which saves
+/// the current state first), delete one, clone, delete the VM.
+#[test]
+#[ignore = "needs the built application, tauri-driver and AVM_TEST_QEMU_DIR (docs/DESKTOP.md)"]
+fn a_vm_is_saved_taken_back_and_cloned_in_the_window() {
+    let Some(setup) = setup() else { return };
+    let Some(qemu) = std::env::var_os("AVM_TEST_QEMU_DIR") else {
+        eprintln!("skipped: AVM_TEST_QEMU_DIR is not set");
+        return;
+    };
+    let scratch = Scratch::new("dsn");
+    let run_dir = scratch.run_dir();
+    let data_dir = scratch.data_dir();
+    let env: [(&str, &OsStr); 3] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", data_dir.as_os_str()),
+        ("AVM_QEMU_DIR", qemu.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+
+    let run = RunDir::new(scratch.run_dir()).expect("scratch runtime dir");
+    let mut client = Client::connect(&run, ClientKind::Cli).expect("avmd");
+    client
+        .call("settings.set", json!({"key": "min_free_disk", "value": 0}))
+        .unwrap();
+    client
+        .call(
+            "vm.create",
+            json!({"name": "e2es", "firmware": "bios", "disk_size_bytes": 64 << 20}),
+        )
+        .expect("vm.create");
+    let mut names = |vm: &str| -> Vec<String> {
+        client.call("vm.show", json!({"vm": vm})).unwrap()["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    open_view(&session, "Virtual machines");
+    click_vm_row(&session, "e2es", "stopped");
+    session.click(&button(&session, "Take snapshot…"));
+    let name = labelled_input(&session, ".dialog label", "Name");
+    session.type_into(&name, "before");
+    session.click(&dialog_button(&session, "Take snapshot"));
+    wait_for_no_dialog(&session);
+    session.wait_for("[data-testid=snapshot-row]", Duration::from_secs(10));
+    assert_eq!(names("e2es"), ["before"]);
+
+    session.click(&session.wait_for(
+        "button[aria-label='Go back to before']:not([disabled])",
+        Duration::from_secs(10),
+    ));
+    session.click(&dialog_button(&session, "Go back"));
+    wait_for_no_dialog(&session);
+    let saved = names("e2es");
+    assert_eq!(saved, ["before-going-back", "before"]);
+    wait_until(
+        Duration::from_secs(10),
+        "both snapshots in the list",
+        || session.find_all("[data-testid=snapshot-row]").len() == 2,
+    );
+
+    session.click(&button(&session, "Clone…"));
+    session.click(&dialog_button(&session, "Clone"));
+    wait_for_vm_row(&session, "e2es-copy", "stopped");
+    wait_for_no_dialog(&session);
+    assert!(names("e2es-copy").is_empty());
+    dismiss_toasts(&session);
+
+    session.click(&session.wait_for(
+        "button[aria-label='Delete before']:not([disabled])",
+        Duration::from_secs(10),
+    ));
+    session.click(&dialog_button(&session, "Delete"));
+    wait_for_no_dialog(&session);
+    assert_eq!(names("e2es"), saved[..1]);
+
+    session.click(&button(&session, "Delete"));
+    session.wait_for(".dialog", Duration::from_secs(5));
+    session.click(&dialog_button(&session, "Delete"));
+    wait_until(Duration::from_secs(30), "only the copy is left", || {
+        let rows = session.find_all("[data-testid=vm-row]");
+        rows.len() == 1 && session.text(&rows[0]).contains("e2es-copy")
+    });
+    drop(client);
     drop(session);
     stop(driver);
 }

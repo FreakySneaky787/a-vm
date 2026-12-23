@@ -17,7 +17,7 @@ use avm_domain::vm::MAX_NAME_LEN;
 
 use crate::Caller;
 use crate::model::{CreateVmFromTemplate, VmDeleted};
-use crate::{Actor, Controller, ControllerError, Result, VmDetail, ensure_free, vm_target};
+use crate::{Actor, Controller, ControllerError, Result, VmDetail, vm_target};
 
 /// `s` with every character but ASCII letters, digits, `-` and `_`
 /// replaced by `-`, and without `-` at either end; may be empty.
@@ -124,7 +124,7 @@ impl Controller {
                     vm.config.name
                 )));
             }
-            ensure_free(store, &vm, Actor::Run(run_id))?;
+            self.live.ensure_free(store, &vm, Actor::Run(run_id))?;
             let (deleted, target, detail) = self.remove_vm(store, vm, false)?;
             let detail = detail.map(|d| format!("{d}, for test run {run_id}"));
             Ok((deleted, target, detail))

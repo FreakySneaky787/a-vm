@@ -213,6 +213,7 @@ function StepEditor({ step, onChange, title }: { step: Step; onChange: (s: Step)
             ["serial_matches", f.kindSerialMatches],
             ["screenshot", f.kindScreenshot],
             ["keys", f.kindKeys],
+            ["boot", f.kindBoot],
           ] as const
         ).map(([k, label]) => (
           <label key={k} className="check">
@@ -220,7 +221,7 @@ function StepEditor({ step, onChange, title }: { step: Step; onChange: (s: Step)
           </label>
         ))}
       </fieldset>
-      {vmStep && <p className="muted">{f.vmStepHelp}</p>}
+      {vmStep && <p className="muted">{kind === "boot" ? f.bootHelp : f.vmStepHelp}</p>}
       {kind === "serial" && (
         <label>
           {f.serial}
@@ -284,9 +285,11 @@ function StepEditor({ step, onChange, title }: { step: Step; onChange: (s: Step)
         )}
         {seconds(f.stepTimeout, step.timeout_secs, (timeout_secs) => set({ timeout_secs }))}
       </div>
-      <label className="check">
-        <input type="checkbox" checked={step.continue_on_failure ?? false} onChange={(e) => set({ continue_on_failure: e.target.checked })} /> {f.continueOnFailure}
-      </label>
+      {kind !== "boot" && (
+        <label className="check">
+          <input type="checkbox" checked={step.continue_on_failure ?? false} onChange={(e) => set({ continue_on_failure: e.target.checked })} /> {f.continueOnFailure}
+        </label>
+      )}
       {!vmStep && <EnvTable label={f.env} value={step.env} onChange={(env) => set({ env })} />}
       {!vmStep && (
         <fieldset className="suite-group">

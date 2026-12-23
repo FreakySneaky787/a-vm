@@ -33,4 +33,14 @@ export const bannerTexts = {
   starting: "Starting…",
   startFailed: "avmd could not be started",
   command: "Start avmd",
+  older: (version: string) => `avmd ${version} is still running. It is older than this window, so new functions fail.`,
+  end: "End the old avmd…",
+  ending: "Ending…",
+  replacing: "The old avmd has ended. Starting the new one…",
+  endTitle: "End the old avmd?",
+  endBody:
+    "This A-VM starts its own avmd in its place. It is not ended while a virtual machine, test run or template build is running. Other A-VM windows, commands and coding agents that use it are cut off. If one of them is importing a disk image, adding an ISO or installing QEMU, let it finish first: an older avmd does not report that.",
+  endFinal: "The new avmd opens your data. After that, the older A-VM cannot use it any more.",
+  endConfirm: "End it and continue",
+  endFailed: "The old avmd was not replaced",
 };

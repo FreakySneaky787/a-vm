@@ -339,3 +339,74 @@ fn kill_pid(pid: u32) {
             .output()
     };
 }
+
+/// Snapshots inside an overlay, and copies of its current state.
+#[test]
+#[ignore = "requires a QEMU installation (AVM_TEST_QEMU_DIR)"]
+fn snapshots_and_copies_of_an_overlay() {
+    use avm_qemu::image::{
+        COPY_CANCELLED, SnapshotAction, change_snapshot, copy_qcow2, create_overlay_sized,
+        create_qcow2, qcow2_virtual_size, resize_qcow2, snapshot_tags,
+    };
+    let runtime = resolve_runtime(&qemu_dir(), RuntimeSource::Environment).unwrap();
+    let dir = std::env::temp_dir().join(format!("avm-snap-it-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let io = runtime
+        .img
+        .with_file_name(avm_qemu::executable_name("qemu-io"));
+    let run = |image: &Path, command: &str| {
+        let out = std::process::Command::new(&io)
+            .args(["-f", "qcow2", "-c", command])
+            .arg(image)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{command}: {text}");
+        !text.contains("Pattern verification failed")
+    };
+    let (base, vm) = (dir.join("base.qcow2"), dir.join("vm.qcow2"));
+    create_qcow2(&runtime, &base, 256 << 20).unwrap();
+    assert!(run(&base, "write -P 1 0 100M"));
+    // Larger than its base, like a VM whose disk was grown.
+    create_overlay_sized(&runtime, &base, &vm, Some(512 << 20)).unwrap();
+    assert!(run(&vm, "write -P 2 10M 20M"));
+    change_snapshot(&runtime, &vm, SnapshotAction::Create, "one").unwrap();
+    assert!(run(&vm, "write -P 3 10M 20M"));
+    resize_qcow2(&runtime, &vm, 1 << 30).unwrap();
+    assert!(run(&vm, "write -P 4 900M 1M"));
+    assert_eq!(snapshot_tags(&runtime, &vm).unwrap(), ["one"]);
+
+    let clone = dir.join("clone.qcow2");
+    let mut last = 0.0;
+    copy_qcow2(&runtime, &vm, Some(&base), &clone, &mut |p| {
+        assert!(p >= last, "{last} then {p}");
+        last = p;
+        true
+    })
+    .unwrap();
+    let alone = dir.join("alone.qcow2");
+    copy_qcow2(&runtime, &vm, None, &alone, &mut |_| true).unwrap();
+    for copy in [&clone, &alone] {
+        assert!(run(copy, "read -P 1 0 10M"));
+        assert!(run(copy, "read -P 3 10M 20M"));
+        assert!(run(copy, "read -P 4 900M 1M"));
+        assert!(snapshot_tags(&runtime, copy).unwrap().is_empty());
+        assert_eq!(qcow2_virtual_size(&runtime, copy).unwrap(), 1 << 30);
+    }
+    let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert!(size(&clone) < 40 << 20, "{}", size(&clone));
+    assert!(size(&alone) > 100 << 20, "{}", size(&alone));
+
+    let stopped = dir.join("stopped.qcow2");
+    let e = copy_qcow2(&runtime, &vm, None, &stopped, &mut |_| false).unwrap_err();
+    assert_eq!(e, COPY_CANCELLED);
+    assert!(!stopped.exists());
+
+    change_snapshot(&runtime, &vm, SnapshotAction::Apply, "one").unwrap();
+    assert!(run(&vm, "read -P 2 10M 20M"));
+    assert_eq!(qcow2_virtual_size(&runtime, &vm).unwrap(), 512 << 20);
+    change_snapshot(&runtime, &vm, SnapshotAction::Delete, "one").unwrap();
+    assert!(change_snapshot(&runtime, &vm, SnapshotAction::Apply, "one").is_err());
+    assert!(run(&vm, "read -P 2 10M 20M"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

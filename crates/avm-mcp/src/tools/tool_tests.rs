@@ -11,7 +11,7 @@ use avm_ipc::AgentInfo;
 use serde_json::{Map, Value, json};
 
 use super::{Ctx, Output, ToolError, all, find};
-use crate::avmd::{Avmd, AvmdError, SideCall};
+use crate::avmd::{Avmd, AvmdError, Next};
 use crate::schema;
 use crate::server::Session;
 
@@ -75,7 +75,7 @@ impl Avmd for Scripted {
         method: &str,
         params: Value,
         timeout: Duration,
-        on_notification: &mut dyn FnMut(&str, &Value) -> Option<SideCall>,
+        on_notification: &mut dyn FnMut(&str, &Value) -> Next,
     ) -> Result<Value, AvmdError> {
         let notes = self
             .notes
@@ -85,8 +85,15 @@ impl Avmd for Scripted {
             .unwrap_or_default();
         let mut side = Vec::new();
         for (m, p) in &notes {
-            if let Some(call) = on_notification(m, p) {
-                side.push(call);
+            match on_notification(m, p) {
+                Next::Wait => {}
+                Next::Call(method, params) => side.push((method, params)),
+                Next::Stop => {
+                    self.calls.push((format!("stopped {method}"), params));
+                    return Err(AvmdError {
+                        message: "the caller stopped waiting".into(),
+                    });
+                }
             }
         }
         let result = self.call(agent, method, params, timeout);
@@ -205,6 +212,8 @@ fn minimal_args(tool: &str) -> Value {
         "template_create" => json!({"name": "deb", "image": "img/debian.qcow2"}),
         "vm_create" => json!({"name": "web", "template": "deb"}),
         "vm_set_password" => json!({"vm": "web", "password": "pw"}),
+        "vm_snapshot_create" | "vm_clone" => json!({"vm": "web", "name": "one"}),
+        "vm_snapshot_restore" | "vm_snapshot_delete" => json!({"vm": "web", "snapshot": "one"}),
         t if t.starts_with("vm_") && t != "vm_list" => json!({"vm": "web"}),
         "guest_exec" => json!({"vm": "web", "program": "true"}),
         "guest_upload" | "guest_download" => json!({"vm": "web", "source": "a", "dest": "b"}),
@@ -957,4 +966,104 @@ fn test_validate_runs_cancel_delete_and_schema_call_avmd_as_documented() {
     );
     assert_eq!(avmd.calls[1].1, json!({"limit": 5}));
     assert_eq!(avmd.calls[2].1, json!({"run": "abcdef01"}));
+}
+
+/// `detail` with snapshots, newest first.
+fn with_snapshots(names: &[&str]) -> Value {
+    let mut d = detail("stopped");
+    d["snapshots"] = names
+        .iter()
+        .map(|n| json!({"id": "s1", "name": n, "state": "ready", "created_ms": 1, "disk_size_bytes": 5}))
+        .collect();
+    d
+}
+
+#[test]
+fn snapshot_tools_call_avmd_as_documented() {
+    let mut avmd = Scripted::default()
+        .answer("snapshot.create", &[with_snapshots(&["one"])])
+        .answer(
+            "snapshot.list",
+            &[with_snapshots(&["one"])["snapshots"].clone()],
+        )
+        .answer(
+            "snapshot.restore",
+            &[with_snapshots(&["before-going-back-x", "one"])],
+        )
+        .answer("snapshot.delete", &[with_snapshots(&[])]);
+    let taken = ok(
+        &mut avmd,
+        "vm_snapshot_create",
+        json!({"vm": "web", "name": "one"}),
+    );
+    assert_eq!(taken.structured["snapshots"][0]["name"], "one");
+    let list = ok(&mut avmd, "vm_snapshots", json!({"vm": "web"}));
+    assert!(list.summary.contains("one: ready"), "{}", list.summary);
+    let back = ok(
+        &mut avmd,
+        "vm_snapshot_restore",
+        json!({"vm": "web", "snapshot": "one", "snapshot_first": true}),
+    );
+    assert!(
+        back.summary.contains("saved as \"before-going-back-x\""),
+        "{}",
+        back.summary
+    );
+    ok(
+        &mut avmd,
+        "vm_snapshot_restore",
+        json!({"vm": "web", "snapshot": "one"}),
+    );
+    ok(
+        &mut avmd,
+        "vm_snapshot_delete",
+        json!({"vm": "web", "snapshot": "one"}),
+    );
+    let params: Vec<&Value> = avmd.calls.iter().map(|(_, p)| p).collect();
+    assert_eq!(
+        params,
+        [
+            &json!({"vm": "web", "name": "one"}),
+            &json!({"vm": "web"}),
+            &json!({"vm": "web", "snapshot": "one", "snapshot_first": true}),
+            &json!({"vm": "web", "snapshot": "one", "snapshot_first": false}),
+            &json!({"vm": "web", "snapshot": "one"}),
+        ]
+    );
+}
+
+#[test]
+fn vm_clone_reports_progress_and_ends_when_the_agent_cancels() {
+    let notes = || {
+        vec![
+            ("vm.clone_progress", json!({"percent": 2.0})),
+            ("vm.clone_progress", json!({"percent": 60.0})),
+        ]
+    };
+    let mut avmd = Scripted::default()
+        .answer("vm.clone", &[detail("stopped")])
+        .notify("vm.clone", notes());
+    let copy = ok(&mut avmd, "vm_clone", json!({"vm": "src", "name": "web"}));
+    assert!(
+        copy.summary.contains("copied VM \"src\""),
+        "{}",
+        copy.summary
+    );
+    assert_eq!(avmd.calls[0].1, json!({"vm": "src", "name": "web"}));
+
+    let mut avmd = Scripted::default().notify("vm.clone", notes());
+    let mut session = TestSession {
+        cancel_at: Some(2),
+        ..Default::default()
+    };
+    let e = run_in(
+        &mut avmd,
+        None,
+        "vm_clone",
+        json!({"vm": "src", "name": "web"}),
+        &mut session,
+    )
+    .unwrap_err();
+    assert!(e.message.contains("vm_list shows it"), "{}", e.message);
+    assert_eq!(avmd.methods(), ["stopped vm.clone"]);
 }

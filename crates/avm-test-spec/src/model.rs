@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize, Serializer};
 
 /// The newest schema version this crate reads and writes. Version 2 adds
 /// the `serial`, `serial_matches`, `screenshot` and `keys` steps (ISO
-/// templates, spec 2026-12-21); a suite keeps the number it was written
-/// with.
-pub const SCHEMA_VERSION: u32 = 2;
+/// templates, spec 2026-12-21), version 3 the `boot` step (spec
+/// 2026-12-22); a suite keeps the number it was written with.
+pub const SCHEMA_VERSION: u32 = 3;
 /// The oldest schema version this crate reads.
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 
@@ -207,6 +207,9 @@ pub struct Step {
     /// With `keys`: first wait until the screen stands still.
     #[serde(default, skip_serializing_if = "is_false")]
     pub when_still: bool,
+    /// Turn the VM off, take its ISO out and start it from here (schema 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootFrom>,
     /// Interpreter of `script`; default per family ([`Family::default_shell`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<Shell>,
@@ -233,6 +236,14 @@ impl Step {
     pub fn applies_to(&self, family: Family) -> bool {
         self.when.is_none_or(|w| w == family)
     }
+}
+
+/// What a `boot` step starts the VM from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BootFrom {
+    /// The VM's disk, where the live system installed itself.
+    Disk,
 }
 
 /// What a step must produce.

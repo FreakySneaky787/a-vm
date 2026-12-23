@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Delete a stopped VM. Its disks go with it unless "Keep its disks" is
-// ticked; then they stay as detached disks (`avm disk list`).
+// ticked; then they stay as detached disks (`avm disk list`). A VM with
+// snapshots cannot keep them: the snapshots are inside its disk.
 import { useState } from "react";
 import type { VmDetail } from "../../api/types";
 import { vms } from "../../api/vms";
@@ -35,7 +36,8 @@ export function DeleteDialog({
   return (
     <ConfirmDialog open={open} title={t.deleteTitle(name)} confirm={t.actions.delete} onConfirm={remove} onClose={onClose}>
       <p>{vm.disks.length > 0 && !keep ? t.deleteWithDisks(vm.disks.length) : t.deleteBody}</p>
-      {vm.disks.length > 0 && (
+      {vm.snapshots.length > 0 && <p>{t.deleteSnapshots(vm.snapshots.length)}</p>}
+      {vm.disks.length > 0 && vm.snapshots.length === 0 && (
         <label className="check">
           <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> {t.keepDisks}
         </label>

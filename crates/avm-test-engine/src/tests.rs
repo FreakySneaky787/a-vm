@@ -550,6 +550,17 @@ fn live_plan() -> TargetPlan {
 }
 
 #[test]
+fn plans_a_boot_step() {
+    let suite = avm_test_spec::parse(
+        "schema: 3\nname: i\ntargets: [{template: iso}]\nsteps: [{boot: disk}]\n",
+    )
+    .unwrap();
+    let plan = plan_target(&suite, Family::Linux, None, false);
+    assert_eq!(plan.steps[0].command, Command::BootDisk);
+    assert!(!plan.steps[0].command.runs_in_guest());
+}
+
+#[test]
 fn plans_new_step_kinds() {
     let plan = live_plan();
     let commands: Vec<_> = plan.steps.iter().map(|s| s.command.clone()).collect();

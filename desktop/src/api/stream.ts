@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Long avmd calls with progress on a connection of their own
-// (crates/avm-desktop `avmd_stream`, `STREAM_METHODS`): `test.watch` and
-// `runtime.install`. Stopping a stream closes its connection; what that
-// means is the method's own (a watched run goes on, an install is cancelled).
+// (crates/avm-desktop `avmd_stream`, `STREAM_METHODS`): `test.watch`,
+// `runtime.install` and `vm.clone`. Stopping a stream closes its connection; what that
+// means is the method's own (a watched run goes on, an install or a
+// copy is cancelled).
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AvmdError } from "./avmd";

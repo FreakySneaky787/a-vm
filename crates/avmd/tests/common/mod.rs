@@ -8,7 +8,9 @@ pub mod rfb;
 // Also used by the desktop end-to-end tests (`#[path]`).
 mod boot_iso;
 #[allow(unused_imports)]
-pub use boot_iso::{BOOT_ISO_MESSAGE, boot_iso};
+pub use boot_iso::{
+    BOOT_DISK_MESSAGE, BOOT_ISO_MESSAGE, boot_iso, disk_boot_sector, installer_iso,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -45,6 +47,8 @@ pub struct TestAvmd {
     /// fetched guest tool in the user's cache never changes what a test
     /// builds.
     guest_tools: Option<PathBuf>,
+    /// The `avmd` program: this build's, or an older release's.
+    program: PathBuf,
     pub child: Child,
 }
 
@@ -86,6 +90,23 @@ impl TestAvmd {
         )
     }
 
+    /// The `avmd` of another release, for upgrade tests; [`Self::upgrade`]
+    /// puts this build's in its place.
+    pub fn start_release(
+        tag: &str,
+        program: &Path,
+        qemu_dir: Option<&Path>,
+        guest_tools: Option<&Path>,
+    ) -> TestAvmd {
+        Self::start_program(
+            tag,
+            QemuMode::Explicit(qemu_dir.map(Path::to_path_buf)),
+            None,
+            guest_tools,
+            program,
+        )
+    }
+
     fn start_mode(tag: &str, qemu: QemuMode) -> TestAvmd {
         Self::start_in(tag, qemu, None)
     }
@@ -100,23 +121,40 @@ impl TestAvmd {
         data: Option<&Path>,
         guest_tools: Option<&Path>,
     ) -> TestAvmd {
+        Self::start_program(tag, qemu, data, guest_tools, Path::new(AVMD))
+    }
+
+    fn start_program(
+        tag: &str,
+        qemu: QemuMode,
+        data: Option<&Path>,
+        guest_tools: Option<&Path>,
+        program: &Path,
+    ) -> TestAvmd {
         let root = std::env::temp_dir().join(format!("avmd-v-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = RunDir::new(root).unwrap();
         let data = data.map_or_else(|| dir.root().join("data"), Path::to_path_buf);
         let guest_tools = guest_tools.map(Path::to_path_buf);
-        let child = Self::spawn(&dir, &qemu, &data, guest_tools.as_deref());
+        let child = Self::spawn(program, &dir, &qemu, &data, guest_tools.as_deref());
         TestAvmd {
             dir,
             qemu,
             data,
             guest_tools,
+            program: program.to_path_buf(),
             child,
         }
     }
 
-    fn spawn(dir: &RunDir, qemu: &QemuMode, data: &Path, guest_tools: Option<&Path>) -> Child {
-        let mut command = Command::new(AVMD);
+    fn spawn(
+        program: &Path,
+        dir: &RunDir,
+        qemu: &QemuMode,
+        data: &Path,
+        guest_tools: Option<&Path>,
+    ) -> Child {
+        let mut command = Command::new(program);
         command
             .arg("--runtime-dir")
             .arg(dir.root())
@@ -175,11 +213,18 @@ impl TestAvmd {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.child = Self::spawn(
+            &self.program,
             &self.dir,
             &self.qemu,
             &self.data,
             self.guest_tools.as_deref(),
         );
+    }
+
+    /// Like [`Self::restart`], but with this build's `avmd`.
+    pub fn upgrade(&mut self) {
+        self.program = AVMD.into();
+        self.restart();
     }
 
     pub fn client(&self, kind: ClientKind) -> Client {

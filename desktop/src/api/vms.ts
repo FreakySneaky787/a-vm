@@ -2,11 +2,18 @@
 // The VM manager's avmd methods (PHASE5_PLAN.md D13), with the parameter
 // names of crates/avmd/src/methods.rs. User actions: avmd may be started.
 import { call } from "./avmd";
+import { openStream, type Stream } from "./stream";
 import type { DiskView, MediaView, PasswordSet, VmChanges, VmDeleted, VmDetail, VmLogs } from "./types";
 
 export const vms = {
   show: (vm: string) => call<VmDetail>("vm.show", { vm }),
   edit: (vm: string, changes: VmChanges) => call<VmDetail>("vm.edit", { vm, changes }),
+  /** Copies a VM into a new one; `onProgress` gets the percentage, and
+   * stopping the stream cancels the copy. */
+  clone: (vm: string, name: string, onProgress: (percent: number) => void): Promise<Stream<VmDetail>> =>
+    openStream<VmDetail>("vm.clone", { vm, name }, (method, params) => {
+      if (method === "vm.clone_progress") onProgress((params as { percent: number }).percent);
+    }),
   remove: (vm: string, keepDisks: boolean) => call<VmDeleted>("vm.delete", { vm, keep_disks: keepDisks }),
   start: (vm: string) => call<VmDetail>("vm.start", { vm }),
   pause: (vm: string) => call<VmDetail>("vm.pause", { vm }),
@@ -19,6 +26,14 @@ export const vms = {
    * avmd first waits that long for a just-started guest. */
   setPassword: (vm: string, password: string, waitSecs?: number) =>
     call<PasswordSet>("guest.set_password", { vm, password, ...(waitSecs ? { wait_secs: waitSecs } : {}) }),
+};
+
+export const snapshots = {
+  create: (vm: string, name: string) => call<VmDetail>("snapshot.create", { vm, name }),
+  /** Goes back; without `snapshotFirst`, the current state is lost. */
+  restore: (vm: string, snapshot: string, snapshotFirst: boolean) =>
+    call<VmDetail>("snapshot.restore", { vm, snapshot, snapshot_first: snapshotFirst }),
+  remove: (vm: string, snapshot: string) => call<VmDetail>("snapshot.delete", { vm, snapshot }),
 };
 
 export const disks = {

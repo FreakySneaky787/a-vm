@@ -150,7 +150,7 @@ fn the_suite_schema_and_persistent_runs_through_avmd() {
     let avmd = TestAvmd::start("sch", None);
     let mut cli = avmd.client(ClientKind::Cli);
     let schema = cli.call("test.schema", json!(null)).unwrap();
-    assert_eq!(schema["properties"]["schema"]["enum"], json!([1, 2]));
+    assert_eq!(schema["properties"]["schema"]["enum"], json!([1, 2, 3]));
     assert_eq!(
         schema["$schema"],
         "https://json-schema.org/draft/2020-12/schema"

@@ -42,6 +42,7 @@ const detail = (id: string, name: string, state: string, updated_ms = 100, extra
   media: [],
   warnings: [],
   not_ready: [],
+  snapshots: [],
   ...extra,
 });
 
@@ -104,6 +105,19 @@ test("selecting_a_vm_shows_its_details", async () => {
   expect(details.textContent).toContain("UEFI");
   expect(within(details).getByTestId("vm-last-error").textContent).toContain("QEMU exited with code 1");
   expect(rows()[0]!.getAttribute("aria-selected")).toBe("true");
+});
+
+test("the_details_open_with_an_older_avmd_that_knows_no_snapshots", async () => {
+  tauri.answer({
+    "vm.list": [summary("a1", "web", "running")],
+    "vm.show": { ...detail("a1", "web", "running"), snapshots: undefined },
+  });
+  render(<View />);
+  await waitFor(() => expect(rows()).toHaveLength(1));
+  fireEvent.click(rows()[0]!);
+  const details = screen.getByTestId("vm-details");
+  await within(details).findByRole("heading", { name: "web" });
+  expect(within(details).getByRole("button", { name: "Shut down" })).toBeTruthy();
 });
 
 test("start_calls_avmd_and_disables_buttons_until_done", async () => {

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window: core defaults, the bridge commands, the console window, suite files, agent setup and the open and save dialogs only (PHASE5_PLAN.md D3, D4, D5, D8). Console windows load remote pages and get no capability.",
+  "description": "The main window: core defaults, the bridge commands, the console window, suite files, ending an older avmd, the notice of a new release, the problem report, agent setup and the open and save dialogs only (PHASE5_PLAN.md D3, D4, D5, D8). Console windows load remote pages and get no capability.",
   "windows": [
     "main"
   ],
@@ -15,6 +15,13 @@
     "allow-open-run-folder",
     "allow-read-suite-file",
     "allow-write-suite-file",
+    "allow-replace-older-avmd",
+    "allow-check-for-update",
+    "allow-open-release-page",
+    "allow-problem-report",
+    "allow-save-report",
+    "allow-open-bug-form",
+    "allow-note-crash",
     "allow-agent-setups",
     "allow-plan-agent-setup",
     "allow-apply-agent-setup",

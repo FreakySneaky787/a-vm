@@ -8,7 +8,8 @@ import type { VmEvent } from "./types";
 
 export type LinkState =
   | { state: "connecting" }
-  | { state: "connected" }
+  /** `older_avmd`: the version of an older avmd that still runs. */
+  | { state: "connected"; older_avmd?: string }
   | { state: "disconnected"; message: string };
 
 /** The current link: first what the app knows already, then every change. */

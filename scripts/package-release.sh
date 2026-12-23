@@ -19,6 +19,8 @@ if [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+# The check reads the installed npm packages, which a fresh clone lacks.
+(cd desktop && npm ci --ignore-scripts --no-fund)
 python3 -I scripts/third_party.py check
 
 # rustc writes source paths into the programs (panic messages). They get
@@ -46,6 +48,6 @@ archive="$name-linux-x86_64.tar.gz"
 tar -C "$release" --owner=0 --group=0 --numeric-owner --sort=name -czf "$release/$archive" "$name"
 rm -rf "$stage"
 (cd "$release" && sha256sum "$archive") > "$release/$archive.sha256"
-cat "$release"/*.sha256 > "$release/SHA256SUMS"
+cat "$release/$name"-*.sha256 > "$release/SHA256SUMS"
 echo "$release/$archive"
 cat "$release/$archive.sha256"

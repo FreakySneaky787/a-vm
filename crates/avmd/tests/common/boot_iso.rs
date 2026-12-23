@@ -6,6 +6,63 @@
 /// What the boot sector of [`boot_iso`] prints on the first serial port.
 pub const BOOT_ISO_MESSAGE: &str = "A-VM CD-ROM boot ok";
 
+/// What the boot sector of [`disk_boot_sector`] prints there.
+#[allow(dead_code)] // Not every test that includes this file uses it.
+pub const BOOT_DISK_MESSAGE: &str = "A-VM disk boot ok";
+
+/// A boot sector for a disk that prints [`BOOT_DISK_MESSAGE`] on COM1 and
+/// halts.
+#[allow(dead_code)]
+pub fn disk_boot_sector() -> [u8; 512] {
+    let mut sector = [0u8; 512];
+    let msg = format!("{BOOT_DISK_MESSAGE}\r\n\0");
+    sector[..PRINT_AND_HALT.len()].copy_from_slice(&PRINT_AND_HALT);
+    sector[PRINT_AND_HALT.len()..PRINT_AND_HALT.len() + msg.len()].copy_from_slice(msg.as_bytes());
+    sector[510..].copy_from_slice(&[0x55, 0xAA]);
+    sector
+}
+
+/// [`boot_iso`] as an installer: after its message it writes
+/// [`disk_boot_sector`] to the first disk through the BIOS, then halts.
+#[allow(dead_code)]
+pub fn installer_iso() -> Vec<u8> {
+    let mut iso = boot_iso();
+    // The BIOS loads two sectors: the code and the sector to write.
+    iso[19 * 2048 + 0x26] = 2;
+    let boot = 20 * 2048;
+    let mut code = PRINT_AND_HALT[..PRINT_AND_HALT.len() - 4].to_vec();
+    // The message moves behind the longer code.
+    code[15] += 19;
+    let msg = format!("{BOOT_ISO_MESSAGE}\r\n\0");
+    // si points behind the message now; the sector to write is `ahead` bytes
+    // further, wherever the BIOS loaded us:
+    // push cs; pop es; mov bx, si; add bx, ahead; mov ax, 0x0301 (write one
+    // sector); mov cx, 1; mov dx, 0x80; int 0x13; cli; hlt; jmp to the cli
+    let ahead = u16::try_from(512 - (code.len() + 23 + msg.len())).unwrap();
+    code.extend([0x0E, 0x07, 0x89, 0xF3, 0x81, 0xC3]);
+    code.extend(ahead.to_le_bytes());
+    code.extend([
+        0xB8, 0x01, 0x03, 0xB9, 0x01, 0x00, 0xBA, 0x80, 0x00, 0xCD, 0x13, 0xFA, 0xF4, 0xEB, 0xFC,
+    ]);
+    code.extend(msg.as_bytes());
+    iso[boot..boot + code.len()].copy_from_slice(&code);
+    iso[boot + 512..boot + 1024].copy_from_slice(&disk_boot_sector());
+    iso
+}
+
+/// 16-bit real-mode code, position independent; the text follows it:
+///   cld; push cs; pop ds
+///   mov dx, 0x3FB; mov al, 3; out dx, al    ; COM1: 8N1, DLAB off
+///   call next; next: pop si; add si, msg - next
+///   mov dx, 0x3F8
+///   loop: lodsb; test al, al; jz done; out dx, al; jmp loop
+///   done: cli; hlt; jmp done
+///   msg: db text, 13, 10, 0
+const PRINT_AND_HALT: [u8; 31] = [
+    0xFC, 0x0E, 0x1F, 0xBA, 0xFB, 0x03, 0xB0, 0x03, 0xEE, 0xE8, 0x00, 0x00, 0x5E, 0x83, 0xC6, 19,
+    0xBA, 0xF8, 0x03, 0xAC, 0x84, 0xC0, 0x74, 0x03, 0xEE, 0xEB, 0xF8, 0xFA, 0xF4, 0xEB, 0xFC,
+];
+
 /// A minimal bootable ISO 9660 image, built here so that the CD-ROM tests
 /// need no download: a primary volume descriptor, an El Torito boot record
 /// and catalog, and a "no emulation" boot sector that prints
@@ -47,20 +104,7 @@ pub fn boot_iso() -> Vec<u8> {
     iso[cat + 0x20] = 0x88;
     iso[cat + 0x26..cat + 0x28].copy_from_slice(&1u16.to_le_bytes());
     iso[cat + 0x28..cat + 0x2C].copy_from_slice(&20u32.to_le_bytes());
-    // 16-bit real-mode boot code, position independent (SeaBIOS jumps to
-    // 07C0:0000):
-    //   cld; push cs; pop ds
-    //   mov dx, 0x3FB; mov al, 3; out dx, al    ; COM1: 8N1, DLAB off
-    //   call next; next: pop si; add si, msg - next
-    //   mov dx, 0x3F8
-    //   loop: lodsb; test al, al; jz done; out dx, al; jmp loop
-    //   done: cli; hlt; jmp done
-    //   msg: db BOOT_ISO_MESSAGE, 13, 10, 0
-    let code: [u8; 31] = [
-        0xFC, 0x0E, 0x1F, 0xBA, 0xFB, 0x03, 0xB0, 0x03, 0xEE, 0xE8, 0x00, 0x00, 0x5E, 0x83, 0xC6,
-        19, 0xBA, 0xF8, 0x03, 0xAC, 0x84, 0xC0, 0x74, 0x03, 0xEE, 0xEB, 0xF8, 0xFA, 0xF4, 0xEB,
-        0xFC,
-    ];
+    let code = PRINT_AND_HALT;
     let boot = 20 * SECTOR;
     iso[boot..boot + code.len()].copy_from_slice(&code);
     let msg = format!("{BOOT_ISO_MESSAGE}\r\n\0");

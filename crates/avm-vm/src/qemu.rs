@@ -26,6 +26,12 @@ use crate::machine::{Backend, LaunchRequest, LogFile, Machine, MachineEvent};
 const QMP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a QEMU whose QMP connection failed gets to exit.
 const EXIT_GRACE: Duration = Duration::from_secs(3);
+/// How long QEMU may take to answer `quit` when a VM is turned off by force.
+/// One that does not answer hangs, and its process is ended at once.
+const QUIT_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long it may then take to finish its disk writes and exit. Together
+/// with the answer this stays below the 30 s clients wait for a command.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest socket path A-VM creates; AF_UNIX allows 107 bytes on Linux and
 /// 108 on Windows.
 const MAX_SOCKET_PATH: usize = 100;
@@ -112,6 +118,7 @@ impl Backend for QemuBackend {
             remove_stale(qga)?;
             resources.qga_socket = Some(qga.clone());
         }
+        resources.append_serial = request.append_serial;
         if request.shell_serial {
             let shell = shell_socket(&request.run_dir);
             check_socket_path(&shell)?;
@@ -508,7 +515,29 @@ impl Machine for QemuMachine {
     }
 
     fn kill(&mut self) -> Result<String, String> {
-        self.qmp = None;
+        // The guest gets no say, but QEMU does: ended from outside, it drops
+        // disk writes the guest made and never flushed, and the qcow2 tables
+        // of new clusters with them. Told to quit, it writes them.
+        // A command error is the late answer to an earlier command; `quit`
+        // itself cannot fail.
+        if let Some(mut qmp) = self.qmp.take()
+            && matches!(
+                qmp.execute("quit", None, QUIT_REPLY_TIMEOUT),
+                Ok(_) | Err(QmpError::Command { .. })
+            )
+        {
+            let deadline = std::time::Instant::now() + QUIT_TIMEOUT;
+            while std::time::Instant::now() < deadline {
+                match self.process.try_wait() {
+                    Ok(Some(status)) => return Ok(status.to_string()),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) => break,
+                }
+            }
+            eprintln!(
+                "avm-vm: QEMU did not finish its disk writes within {QUIT_TIMEOUT:?}; ending it"
+            );
+        }
         self.process.kill().map(|status| status.to_string())
     }
 

@@ -136,3 +136,15 @@ test("the_form_edits_serial_screenshot_and_keys_steps_and_sets_schema_2", () => 
   fireEvent.click(within(build).getByLabelText("Command line", { selector: "input" }));
   expect(last.steps[0]).toEqual({ name: "build", script: "" });
 });
+
+test("the_form_adds_a_restart_from_the_disk_and_sets_schema_3", () => {
+  render(<Harness />);
+  const build = step("build");
+  fireEvent.click(within(build).getByLabelText("Restart from the disk", { selector: "input" }));
+  expect(last.steps[0]).toEqual({ name: "build", boot: "disk" });
+  expect(last.schema).toBe(3);
+  expect(within(build).getByText(/takes the ISO out/)).toBeTruthy();
+  expect(within(build).queryByLabelText("Continue after a failure")).toBeNull();
+  fireEvent.click(within(build).getByLabelText("Command line", { selector: "input" }));
+  expect(last.steps[0]).toEqual({ name: "build", script: "" });
+});

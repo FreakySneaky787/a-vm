@@ -7,7 +7,8 @@
 //! that exists: `AVM_TEST_WINDOWS_DATA_DIR` is an A-VM data directory with
 //! a ready Windows template named `AVM_TEST_WINDOWS_TEMPLATE` (default
 //! `win11`), built with `avm template create --iso`. Never point it at real
-//! data: the test creates a VM `wt7` there and deletes it at the end.
+//! data: the tests create the VMs `wt7`, `wt8` and `wt8c` there and delete
+//! them at the end. They share the directory, so run one at a time.
 //! Also needs `AVM_TEST_QEMU_DIR` and the host's OpenSSH client.
 
 mod common;
@@ -369,4 +370,105 @@ fn runs_commands_and_moves_files_in_a_windows_guest() {
         json!({"program": "cmd.exe", "args": ["/d", "/c", "rd /s /q wg7"]}),
     );
     remove_vm(&mut cli);
+}
+
+/// A command in `vm`'s PowerShell; its output, trimmed.
+fn powershell(cli: &mut Client, vm: &str, script: &str) -> String {
+    let r = cli
+        .call_with_timeout(
+            "guest.exec",
+            json!({"vm": vm, "shell": "powershell", "program": script}),
+            Duration::from_secs(180),
+        )
+        .unwrap();
+    assert_eq!(r["exit_code"], 0, "{script}: {}", text(&r["stderr"]));
+    text(&r["stdout"]).trim().to_owned()
+}
+
+fn start_ready(cli: &mut Client, vm: &str) {
+    cli.call("vm.start", json!({"vm": vm})).unwrap();
+    let ready = cli
+        .call_with_timeout(
+            "vm.wait_ready",
+            json!({"vm": vm, "timeout_secs": 600}),
+            Duration::from_secs(660),
+        )
+        .unwrap();
+    eprintln!("{vm}-ready {{\"seconds\": {}}}", ready["seconds"]);
+}
+
+/// Shuts Windows down from inside (its ACPI button is not reliable), so
+/// that what was written is on the disk.
+fn stop(cli: &mut Client, vm: &str) {
+    powershell(cli, vm, "shutdown.exe /s /t 1");
+    let deadline = Instant::now() + Duration::from_secs(240);
+    while cli.call("vm.show", json!({"vm": vm})).unwrap()["state"] != "stopped" {
+        assert!(Instant::now() < deadline, "{vm} does not stop");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Snapshots and a clone of a Windows VM (ADR-0035).
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_WINDOWS_DATA_DIR with a ready Windows template, and ssh"]
+fn a_windows_vm_goes_back_and_its_clone_is_ready() {
+    let qemu = env_path("AVM_TEST_QEMU_DIR");
+    let data = env_path("AVM_TEST_WINDOWS_DATA_DIR");
+    let template =
+        std::env::var("AVM_TEST_WINDOWS_TEMPLATE").unwrap_or_else(|_| "win11".to_owned());
+    let avmd = TestAvmd::start_with_data("wg8", &qemu, &data);
+    let mut cli = avmd.client(ClientKind::Cli);
+    let remove = |cli: &mut Client| {
+        for vm in ["wt8c", "wt8"] {
+            let _ = cli.call("vm.force_stop", json!({"vm": vm}));
+            let _ = cli.call("vm.delete", json!({"vm": vm}));
+        }
+    };
+    remove(&mut cli);
+    cli.call(
+        "vm.create_from_template",
+        json!({"name": "wt8", "template": template}),
+    )
+    .unwrap();
+    start_ready(&mut cli, "wt8");
+    powershell(&mut cli, "wt8", "Set-Content keep.txt first");
+    stop(&mut cli, "wt8");
+    cli.call("snapshot.create", json!({"vm": "wt8", "name": "before"}))
+        .unwrap();
+
+    start_ready(&mut cli, "wt8");
+    powershell(&mut cli, "wt8", "Remove-Item keep.txt");
+    stop(&mut cli, "wt8");
+    cli.call(
+        "snapshot.restore",
+        json!({"vm": "wt8", "snapshot": "before", "snapshot_first": true}),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let copy = cli
+        .call_with_timeout(
+            "vm.clone",
+            json!({"vm": "wt8", "name": "wt8c"}),
+            Duration::from_secs(600),
+        )
+        .unwrap();
+    let path = copy["disks"][0]["path"].as_str().unwrap();
+    eprintln!(
+        "windows-clone {{\"seconds\": {:.1}, \"bytes\": {}}}",
+        started.elapsed().as_secs_f64(),
+        std::fs::metadata(path).unwrap().len()
+    );
+
+    // Both at once; the file is back in the one and came along to the other.
+    start_ready(&mut cli, "wt8");
+    start_ready(&mut cli, "wt8c");
+    assert_eq!(powershell(&mut cli, "wt8", "Get-Content keep.txt"), "first");
+    powershell(&mut cli, "wt8c", "Set-Content keep.txt changed");
+    assert_eq!(powershell(&mut cli, "wt8", "Get-Content keep.txt"), "first");
+    assert_eq!(
+        powershell(&mut cli, "wt8c", "Get-Content keep.txt"),
+        "changed"
+    );
+    remove(&mut cli);
 }

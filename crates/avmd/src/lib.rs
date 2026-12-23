@@ -156,6 +156,7 @@ pub fn run(config: &Config) -> Result<(), RunError> {
         config.idle_timeout,
         controller,
         config.novnc_dir.clone(),
+        dir.clone(),
     );
 
     drop(listener);
@@ -210,6 +211,7 @@ fn serve(
     idle_timeout: Duration,
     controller: Controller,
     novnc_dir: Option<std::path::PathBuf>,
+    run_dir: RunDir,
 ) -> Result<(), RunError> {
     let pid = std::process::id();
     let shared = Arc::new(Shared {
@@ -222,6 +224,7 @@ fn serve(
             pid,
             started: SystemTime::now(),
             controller: Arc::new(controller),
+            run_dir,
             subscribed: Arc::default(),
             novnc_dir,
         },
@@ -229,6 +232,16 @@ fn serve(
         next_connection: AtomicU64::new(1),
         last_activity: Mutex::new(Instant::now()),
     });
+    // What the previous avmd left of snapshots and copies. It needs the
+    // runtime, whose first use can take a while, so clients are not kept
+    // waiting for it.
+    let controller = Arc::clone(&shared.handler.controller);
+    if let Err(e) = std::thread::Builder::new()
+        .name("tidy".into())
+        .spawn(move || controller.tidy_unfinished())
+    {
+        log(&format!("cannot clean up unfinished operations: {e}"));
+    }
     loop {
         match listener.accept() {
             Ok(stream) => {
@@ -264,11 +277,13 @@ fn serve(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 let controller = &shared.handler.controller;
-                let running =
-                    controller.active_vms() + controller.active_builds() + controller.active_runs();
+                let running = controller.active_vms()
+                    + controller.active_builds()
+                    + controller.active_runs()
+                    + controller.active_operations();
                 if running > 0 {
-                    // A running VM, template build or test run keeps avmd alive; the
-                    // idle period starts when the last one ends.
+                    // A running VM, template build, test run, snapshot, clone or copy keeps
+                    // avmd alive; the idle period starts when the last one ends.
                     *shared
                         .last_activity
                         .lock()

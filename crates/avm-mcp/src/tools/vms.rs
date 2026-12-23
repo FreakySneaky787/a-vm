@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use super::snapshots::{snapshot_view, snapshots_schema};
 use super::{
     Ctx, Effect, Output, QUICK, Tool, ToolError, bool_arg, input, pick, reference, required, short,
     u64_arg,
@@ -115,7 +116,7 @@ pub(super) const SET_PASSWORD: Tool = Tool {
 pub(super) const DELETE: Tool = Tool {
     name: "vm_delete",
     title: "Delete a VM",
-    description: "Delete a stopped VM with its disks, keys and logs. Refused while it \
+    description: "Delete a stopped VM with its disks, snapshots, keys and logs. Refused while it \
         runs (stop it first) and for the disposable VMs of running test runs. Cannot \
         be undone.",
     input_schema: vm_input,
@@ -125,9 +126,19 @@ pub(super) const DELETE: Tool = Tool {
 };
 
 /// The fields of a VM an agent acts on, from `avmd`'s `VmDetail`.
-fn view(d: &Value) -> Value {
+pub(super) fn view(d: &Value) -> Value {
     let config = &d["config"];
-    let mut v = pick(d, &["id", "state", "run_id", "ssh_port", "last_error"]);
+    let mut v = pick(
+        d,
+        &[
+            "id",
+            "state",
+            "run_id",
+            "ssh_port",
+            "last_error",
+            "restoring",
+        ],
+    );
     v.extend(pick(
         config,
         &["name", "guest_os", "vcpus", "memory_mib", "firmware"],
@@ -139,6 +150,15 @@ fn view(d: &Value) -> Value {
         .map(|disk| Value::Object(pick(disk, &["id", "size_bytes"])))
         .collect();
     v.insert("disks".into(), json!(disks));
+    let snapshots: Vec<Value> = d["snapshots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(snapshot_view)
+        .collect();
+    if !snapshots.is_empty() {
+        v.insert("snapshots".into(), json!(snapshots));
+    }
     let guest = &d["guest"];
     if guest.is_object() {
         v.extend(pick(guest, &["template", "readiness"]));
@@ -166,7 +186,7 @@ fn view(d: &Value) -> Value {
     Value::Object(v)
 }
 
-fn vm_schema() -> Value {
+pub(super) fn vm_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -206,6 +226,12 @@ fn vm_schema() -> Value {
                 "properties": { "at_ms": { "type": "integer" }, "message": { "type": "string" } }
             },
             "run_id": { "type": "string", "description": "The test run a disposable VM belongs to." },
+            "snapshots": snapshots_schema(),
+            "restoring": {
+                "type": "string",
+                "description": "Going back to this snapshot was interrupted: go back again \
+                    (vm_snapshot_restore) before anything else."
+            },
             "warnings": { "type": "array", "items": { "type": "string" } },
             "not_ready": {
                 "type": "array", "items": { "type": "string" },
@@ -241,7 +267,7 @@ fn vm_input() -> Value {
     input(json!({ "vm": reference("VM") }), &["vm"])
 }
 
-fn vm_output(v: Value, prefix: &str) -> Output {
+pub(super) fn vm_output(v: Value, prefix: &str) -> Output {
     Output {
         summary: format!("{prefix}{}", line(&v)),
         structured: v,

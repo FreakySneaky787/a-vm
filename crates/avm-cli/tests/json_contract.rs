@@ -42,6 +42,7 @@ const WITHOUT_QEMU: &[&str] = &[
     "vm attach-media",
     "vm detach-media",
     "vm delete",
+    "vm snapshot list",
     "disk list",
     "media add",
     "media list",
@@ -60,6 +61,7 @@ const WITHOUT_QEMU: &[&str] = &[
     "settings set",
     "settings reset",
     "storage",
+    "report",
     "mcp status",
     "mcp enable",
     "mcp disable",
@@ -548,6 +550,9 @@ fn without_qemu(a: &Avmd) {
     assert_eq!(attached["media"][0]["id"], media["id"]);
     a.ok("vm detach-media", &["vm", "detach-media", "c1", "tiny"]);
     a.ok("vm logs", &["vm", "logs", "c1"]);
+    a.ok("vm snapshot list", &["vm", "snapshot", "list", "c1"]);
+    let refused = a.error(&["vm", "clone", "c1", "c2"]);
+    assert!(refused.to_string().contains("no system disk"), "{refused}");
     a.ok("vm delete", &["vm", "delete", "c1", "--yes"]);
     a.ok("media remove", &["media", "remove", "tiny", "--yes"]);
     a.ok("disk list", &["disk", "list"]);
@@ -617,6 +622,11 @@ fn without_qemu(a: &Avmd) {
     a.ok("test runs", &["test", "runs"]);
     a.ok("audit", &["audit", "--limit", "5"]);
     a.ok("storage", &["storage"]);
+    let v = a.ok("report", &["report"]);
+    assert_eq!(v["complete"], true);
+    let out = a.path("report.txt");
+    a.ok("report", &["report", "--out", p(&out)]);
+    assert!(out.exists());
 
     // Errors: avmd's code on stderr.
     let e = a.error(&["vm", "show", "nosuch"]);
@@ -707,6 +717,28 @@ fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
     let grown = a.ok("disk resize", &["disk", "resize", &id, "--size", "2G"]);
     assert_eq!(grown["size_bytes"], 2u64 << 30);
     a.ok("disk attach", &["disk", "attach", &id, "--vm", "d1"]);
+    let saved = a.ok(
+        "vm snapshot create",
+        &["vm", "snapshot", "create", "d1", "one"],
+    );
+    assert_eq!(saved["snapshots"][0]["state"], "ready");
+    a.ok("vm snapshot list", &["vm", "snapshot", "list", "d1"]);
+    let back = a.ok(
+        "vm snapshot restore",
+        &["vm", "snapshot", "restore", "d1", "one", "--snapshot-first"],
+    );
+    assert_eq!(back["snapshots"].as_array().unwrap().len(), 2);
+    let auto = s(&back["snapshots"][0]["name"]).to_owned();
+    a.ok("settings set", &["settings", "set", "min_free_disk", "0"]);
+    let copy = a.ok("vm clone", &["vm", "clone", "d1", "d2"]);
+    assert_eq!(copy["snapshots"], serde_json::json!([]));
+    a.ok("vm delete", &["vm", "delete", "d2", "--yes"]);
+    for name in ["one", &auto] {
+        a.ok(
+            "vm snapshot delete",
+            &["vm", "snapshot", "delete", "d1", name, "--yes"],
+        );
+    }
     a.ok("disk detach", &["disk", "detach", &id]);
     a.ok("disk delete", &["disk", "delete", &id, "--yes"]);
     a.ok("vm delete", &["vm", "delete", "d1", "--yes"]);

@@ -4,14 +4,12 @@ What is planned for A-VM. There are no dates: it is ready when it works. Somethi
 
 ## Now: the alpha
 
-Virtual machines, templates, automated tests, coding agents, the command line and GitHub Actions work. The alpha is there to find out what breaks on computers other than ours.
+Virtual machines with snapshots and clones, templates, automated tests, coding agents, the command line and GitHub Actions work. The alpha is there to find out what breaks on computers other than ours: **Settings → Report a problem…** collects what we need to help you, and you read it before you pass it on.
 
 ## Next
 
 In this order:
 
-- **Easier bug reports:** one button collects what we need to help you, and nothing that is secret.
-- **Snapshots and clones:** save the state of a VM, go back to it, and copy a VM.
 - **Faster tests:** templates built on other templates, for example Debian with your toolchain already installed, and test VMs that start in seconds instead of booting.
 - **Bigger tests:** several VMs in one test, such as a client and a server, and tests of what happens when the network drops or a program dies.
 - **Better results:** a report to open in the browser, the history of your runs, and a warning when a test passes only sometimes.

@@ -20,6 +20,7 @@ const vm = (state: string, display = "vga") =>
     media: [],
     warnings: [],
     not_ready: [],
+    snapshots: [],
   }) as unknown as VmDetail;
 
 const session = (n: number) => ({ url: `http://127.0.0.1:4000${n}/${"t".repeat(64)}/`, port: 40000 + n, connect_within_secs: 120 });

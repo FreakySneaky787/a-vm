@@ -99,15 +99,10 @@ fn reconnects_after_avmd_went_away() {
     first.kill();
     let _second = FakeAvmd::start(&run_dir, 2222);
 
-    // The first call after the loss may report it; the next one reconnects.
-    let pid = match bridge.call("version", json!({})) {
-        Ok(v) => v["pid"].clone(),
-        Err(BridgeError::Connection { .. }) => {
-            bridge.call("version", json!({})).unwrap()["pid"].clone()
-        }
-        Err(e) => panic!("unexpected error: {e:?}"),
-    };
-    assert_eq!(pid, 2222);
+    // Already the first call after the loss: "Start avmd" is one click.
+    assert_eq!(bridge.call("version", json!({})).unwrap()["pid"], 2222);
+    // The check itself does not harm a connection that stands.
+    assert_eq!(bridge.call("version", json!({})).unwrap()["pid"], 2222);
 }
 
 #[test]

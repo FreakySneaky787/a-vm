@@ -36,6 +36,7 @@ struct Converted {
 
 impl Controller {
     pub fn import_vm(&self, client: &Caller, req: &ImportVm) -> Result<VmDetail> {
+        let _copying = self.live.copying();
         let converted = self
             .host_path(client, &req.image, "the image")
             .and_then(|image| {

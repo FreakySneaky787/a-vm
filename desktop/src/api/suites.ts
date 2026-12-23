@@ -53,6 +53,8 @@ export interface Step {
   keys?: string[];
   /** Schema 2, with `keys`: first wait until the screen stands still. */
   when_still?: boolean;
+  /** Schema 3: turn the VM off, take its ISO out and start it from its disk. */
+  boot?: "disk";
 }
 
 /** Suite schema 1 as `test.parse` gives it (ADR-0023). */

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use avm_domain::ClientKind;
 use avm_ipc::Client;
-use common::{BOOT_ISO_MESSAGE, TestAvmd, boot_iso};
+use common::{BOOT_DISK_MESSAGE, BOOT_ISO_MESSAGE, TestAvmd, boot_iso, installer_iso};
 use serde_json::{Value, json};
 
 fn env_path(name: &str) -> PathBuf {
@@ -163,5 +163,62 @@ fn an_iso_template_runs_boot_checks() {
     cli.call("template.delete", json!({ "template": "bootiso" }))
         .unwrap();
     assert_eq!(cli.call("template.list", Value::Null).unwrap(), json!([]));
+    std::fs::remove_dir_all(&src).unwrap();
+}
+
+/// `boot: disk`: the ISO writes a boot sector to the disk, and the restarted
+/// VM boots it; without one, the same suite fails. The tiny system ignores
+/// the power button, so this is the hard way off, too.
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR"]
+fn an_iso_target_restarts_from_the_disk_it_wrote() {
+    let qemu = env_path("AVM_TEST_QEMU_DIR");
+    let avmd = TestAvmd::start("lbd", Some(&qemu));
+    avmd.without_disk_floor();
+    let mut cli = avmd.client(ClientKind::Cli);
+    let src = std::env::temp_dir().join(format!("avm-lbd-{}", std::process::id()));
+    std::fs::create_dir_all(&src).unwrap();
+    for (name, iso) in [("installs", installer_iso()), ("forgets", boot_iso())] {
+        let file = src.join(format!("{name}.iso"));
+        std::fs::write(&file, iso).unwrap();
+        let created = cli
+            .call(
+                "template.create",
+                json!({"name": name, "guest_os": "linux", "iso": file,
+                       "firmware": "bios", "ready_text": BOOT_ISO_MESSAGE}),
+            )
+            .unwrap();
+        wait_built(&mut cli, &created["id"]);
+    }
+    let suite = format!(
+        "schema: 3\nname: restart\ntargets: [{{template: installs}}, {{template: forgets}}]\n\
+         steps:\n  - boot: disk\n  - serial: {BOOT_DISK_MESSAGE}\n    timeout_secs: 60\n"
+    );
+    let r = cli
+        .call_streaming(
+            "test.run",
+            json!({"yaml": suite, "wait": true}),
+            Duration::from_secs(10 * 60),
+            &mut |_| {},
+        )
+        .unwrap();
+    for t in r["targets"].as_array().unwrap() {
+        let expected = if t["name"] == "installs" {
+            "passed"
+        } else {
+            "failed"
+        };
+        assert_eq!(t["state"], expected, "{r:#}");
+        assert_eq!(t["steps"][0]["result"], "pass", "{r:#}");
+    }
+    // Neither log mixes the two systems.
+    let artifacts = PathBuf::from(r["dir"].as_str().unwrap()).join("artifacts");
+    for target in std::fs::read_dir(artifacts).unwrap().flatten() {
+        let read = |f: &str| {
+            String::from_utf8_lossy(&std::fs::read(target.path().join(f)).unwrap()).into_owned()
+        };
+        assert!(read("serial-live.log").contains(BOOT_ISO_MESSAGE));
+        assert!(!read("serial.log").contains(BOOT_ISO_MESSAGE));
+    }
     std::fs::remove_dir_all(&src).unwrap();
 }
