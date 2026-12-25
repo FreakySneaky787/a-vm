@@ -9,7 +9,7 @@ export const settingsTexts = {
   ceilings: {
     title: "Ceilings",
     about:
-      "The test scheduler keeps to these limits. A test target waits until it fits; a run that can never fit is refused when it is submitted. Changes apply to targets that start from now on.",
+      "The test scheduler keeps to these limits. A test target waits until it fits; a run that can never fit is refused when it is submitted. Changes apply to targets that start from now on. keep_runs is about space instead: how many ended runs stay.",
     columns: { setting: "Setting", value: "Value", default: "Default" },
     save: "Save",
     reset: "Reset",

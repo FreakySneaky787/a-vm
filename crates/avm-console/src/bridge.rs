@@ -32,12 +32,14 @@ use crate::novnc::NovncAssets;
 use crate::websocket::{self, OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING, OP_PONG, OP_TEXT};
 
 const VIEWER_HTML: &[u8] = include_bytes!("../assets/viewer.html");
+const START_JS: &[u8] = include_bytes!("../assets/start.js");
 const VIEWER_JS: &[u8] = include_bytes!("../assets/viewer.js");
 
 const USED_UP: &[u8] = b"This console link has been used. Each link works once: run \
 `avm console <vm>` again for a new one.\n";
 
-/// How long a client may take to send its request head.
+/// How long a client may take to send its request head, and how long a
+/// connection may stay quiet before the next one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at the same time (the browser loads noVNC's modules
 /// in parallel); further connections are closed.
@@ -235,54 +237,78 @@ fn handle(shared: &Arc<Shared>, mut stream: TcpStream) {
     {
         return;
     }
-    let Ok(req) = http::read_request(&mut stream) else {
-        let _ = http::respond_error(&mut stream, 400, "Bad Request");
-        return;
-    };
+    loop {
+        let req = match http::read_request(&mut stream) {
+            Ok(Some(req)) => req,
+            Ok(None) => return,
+            Err(_) => {
+                let _ = http::respond_error(&mut stream, 400, "Bad Request");
+                return;
+            }
+        };
+        match answer(shared, &mut stream, &req) {
+            Ok(Next::Request) => {}
+            Ok(Next::WebSocket) => return websocket(shared, stream, &req),
+            Ok(Next::Close) | Err(_) => return,
+        }
+    }
+}
+
+/// What follows a request on its connection.
+enum Next {
+    Request,
+    WebSocket,
+    Close,
+}
+
+/// Checks one request and answers it, unless it is for the WebSocket. A
+/// refusal ends the connection.
+fn answer(shared: &Shared, stream: &mut TcpStream, req: &Request) -> io::Result<Next> {
+    let mut refuse =
+        |status, reason| http::respond_error(&mut *stream, status, reason).map(|()| Next::Close);
     if req.header("host") != Some(shared.host().as_str()) {
-        let _ = http::respond_error(&mut stream, 403, "Forbidden");
-        return;
+        return refuse(403, "Forbidden");
     }
     if req.method != "GET" {
-        let _ = http::respond_error(&mut stream, 405, "Method Not Allowed");
-        return;
+        return refuse(405, "Method Not Allowed");
     }
     let path = req.target.split(['?', '#']).next().unwrap_or_default();
     let Some(path) = path.strip_prefix('/') else {
-        let _ = http::respond_error(&mut stream, 404, "Not Found");
-        return;
+        return refuse(404, "Not Found");
     };
     let (presented, rest) = match path.split_once('/') {
         Some((t, rest)) => (t, Some(rest)),
         None => (path, None),
     };
     if !shared.token.matches(presented) {
-        let _ = http::respond_error(&mut stream, 404, "Not Found");
-        return;
+        return refuse(404, "Not Found");
     }
     // A viewer has connected: the page and its scripts were loaded before
     // that, so nothing is served any more. A reload gets a clear answer
     // instead of a page whose scripts can no longer load.
     if shared.used.load(Ordering::SeqCst) {
-        let _ = http::respond(
-            &mut stream,
-            410,
-            "Gone",
-            &[("Content-Type", "text/plain; charset=utf-8")],
-            USED_UP,
-        );
-        return;
+        let text = [("Content-Type", "text/plain; charset=utf-8")];
+        http::respond(stream, false, 410, "Gone", &text, USED_UP)?;
+        return Ok(Next::Close);
     }
-    let result = match rest {
+    // Nobody connected in time. The listener is closed, but a connection
+    // from before may still be there.
+    if shared.ended.load(Ordering::SeqCst) {
+        return refuse(410, "Gone");
+    }
+    let keep = req.may_be_followed();
+    match rest {
         None => http::respond(
-            &mut stream,
+            stream,
+            keep,
             301,
             "Moved Permanently",
             &[("Location", &format!("/{}/", shared.token.as_str()))],
             b"",
-        ),
+        )?,
         Some("") => http::respond(
-            &mut stream,
+            stream,
+            keep,
             200,
             "OK",
             &[
@@ -293,28 +319,24 @@ fn handle(shared: &Arc<Shared>, mut stream: TcpStream) {
                 ),
             ],
             VIEWER_HTML,
-        ),
-        Some("viewer.js") => script(&mut stream, VIEWER_JS),
-        Some("websockify") => return websocket(shared, stream, &req),
-        Some(other) => match other
-            .strip_prefix("novnc/")
-            .and_then(|p| shared.assets.script(p))
-        {
-            Some(body) => script(&mut stream, body),
-            None => http::respond_error(&mut stream, 404, "Not Found"),
-        },
-    };
-    let _ = result;
-}
-
-fn script(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-    http::respond(
-        stream,
-        200,
-        "OK",
-        &[("Content-Type", "text/javascript; charset=utf-8")],
-        body,
-    )
+        )?,
+        Some("websockify") => return Ok(Next::WebSocket),
+        Some(file) => {
+            let body = match file {
+                "start.js" => Some(START_JS),
+                "viewer.js" => Some(VIEWER_JS),
+                other => other
+                    .strip_prefix("novnc/")
+                    .and_then(|p| shared.assets.script(p)),
+            };
+            let Some(body) = body else {
+                return refuse(404, "Not Found");
+            };
+            let kind = [("Content-Type", "text/javascript; charset=utf-8")];
+            http::respond(stream, keep, 200, "OK", &kind, body)?;
+        }
+    }
+    Ok(if keep { Next::Request } else { Next::Close })
 }
 
 fn websocket(shared: &Arc<Shared>, mut stream: TcpStream, req: &Request) {

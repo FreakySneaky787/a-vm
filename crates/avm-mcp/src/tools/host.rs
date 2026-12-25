@@ -27,8 +27,8 @@ pub(super) const SETTINGS: Tool = Tool {
     name: "host_settings",
     title: "Show A-VM's resource ceilings",
     description: "Show the ceilings A-VM's scheduler keeps to: concurrent test targets, \
-        vCPUs and memory of all running VMs, the free disk space it keeps, and the \
-        artifact size per run. Only the user can change them (`avm settings set`). \
+        vCPUs and memory of all running VMs, the free disk space it keeps, the \
+        artifact size per run, and how many ended runs it keeps. Only the user can change them (`avm settings set`). \
         Read-only.",
     input_schema: no_arguments,
     output_schema: settings_schema,
@@ -115,6 +115,7 @@ fn host_doctor(ctx: &mut Ctx<'_>, _args: &Map<String, Value>) -> Result<Output, 
     Ok(Output {
         summary,
         structured: report,
+        image: None,
     })
 }
 
@@ -156,6 +157,7 @@ fn host_settings(ctx: &mut Ctx<'_>, _args: &Map<String, Value>) -> Result<Output
     Ok(Output {
         summary,
         structured: json!({ "settings": list }),
+        image: None,
     })
 }
 
@@ -227,6 +229,7 @@ fn host_storage(ctx: &mut Ctx<'_>, _args: &Map<String, Value>) -> Result<Output,
             "other_bytes": usage["other_bytes"],
             "items": items,
         }),
+        image: None,
     })
 }
 
@@ -318,5 +321,6 @@ fn audit_list(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, To
     Ok(Output {
         summary,
         structured: json!({ "events": list }),
+        image: None,
     })
 }

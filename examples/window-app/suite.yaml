@@ -1,0 +1,56 @@
+# A-VM test suite for a program with a window: it is built in a Windows 11
+# VM, opened on its desktop, and used with the mouse and the keyboard.
+# Check it with: avm test validate examples/window-app/suite.yaml
+schema: 4
+name: window-app
+description: Uses a to-do list like a person, and checks what it shows and saves.
+project:
+  path: .
+  dest: todo
+  exclude: [out, pictures, suite.yaml, README.md]
+targets:
+  - template: win11
+    name: windows-11
+setup:
+  - name: build
+    run: [powershell.exe, -NoProfile, -ExecutionPolicy, Bypass, -File, build.ps1]
+  - name: log in
+    login: desktop
+steps:
+  - name: open the program
+    open: [out/todo.exe]
+  - name: the window is there
+    shows: pictures/add.png
+    timeout_secs: 60
+  - name: add two tasks
+    input:
+      - type: "buy milk"
+      - click: {picture: pictures/add.png}
+      - type: "call Kim"
+      - click: {picture: pictures/add.png}
+    timeout_secs: 60
+  - name: tick the first one
+    input:
+      - click: {picture: pictures/buy-milk.png}
+    timeout_secs: 30
+  - name: it is ticked
+    shows: pictures/ticked.png
+    timeout_secs: 30
+  - name: how it looks
+    screenshot: todo
+  - name: both tasks are saved
+    script: Get-Content todo.txt
+    expect:
+      stdout:
+        contains: ["[x] buy milk", "[ ] call Kim"]
+
+  - name: close it
+    input:
+      - keys: [alt-f4]
+  - name: open it again
+    open: [out/todo.exe]
+  - name: the task is still ticked
+    shows: pictures/still-ticked.png
+    timeout_secs: 60
+artifacts:
+  - path: todo/todo.txt

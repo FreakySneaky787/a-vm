@@ -13,19 +13,21 @@
 
 mod check;
 mod detect;
+pub mod input;
 mod model;
 mod schema;
 mod starter;
 
 pub use check::{
-    MAX_ARTIFACTS, MAX_COMMAND_BYTES, MAX_NAME_CHARS, MAX_STEPS, MAX_TARGETS,
-    MIN_BOOT_TIMEOUT_SECS, SpecIssue, check, check_targets, compile_pattern, is_env_name,
+    MAX_ARTIFACTS, MAX_COMMAND_BYTES, MAX_DELAY_MS, MAX_HELPERS, MAX_NAME_CHARS, MAX_PICTURES,
+    MAX_STEPS, MAX_TARGETS, MEMORY_MIB, MIN_BOOT_TIMEOUT_SECS, SpecIssue, TARGET_HOST, VCPUS,
+    artifact_hint, check, check_targets, compile_pattern, is_env_name, notes,
 };
 pub use detect::{DETECT_READS, Detection, FolderView, detect};
 pub use model::{
     Artifact, BootFrom, DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_STEP_TIMEOUT_SECS, EnvValue, ExitCodes,
-    Expect, Family, MAX_TIMEOUT_SECS, MIN_SCHEMA_VERSION, OutputExpect, Project, SCHEMA_VERSION,
-    Shell, Step, Suite, Target,
+    Expect, Family, Helper, LoginTo, MAX_TIMEOUT_SECS, MIN_SCHEMA_VERSION, NetworkFault,
+    OutputExpect, PowerFault, Project, SCHEMA_VERSION, Shell, Step, Suite, Target, VmSize,
 };
 pub use schema::{SCHEMA_ID, json_schema};
 pub use starter::starter;

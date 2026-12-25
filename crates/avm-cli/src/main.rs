@@ -41,6 +41,8 @@ struct Args {
     command: Command,
 }
 
+// One value per process, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Show the client and controller versions.
@@ -66,6 +68,9 @@ enum Command {
     /// with `avm test init`; the terms are explained in docs/GLOSSARY.md.
     #[command(subcommand)]
     Test(TestCommand),
+    /// Excerpts of the screen, which test steps wait for and click on.
+    #[command(subcommand)]
+    Picture(PictureCommand),
     /// Show or change the test scheduler's ceilings.
     #[command(subcommand)]
     Settings(SettingsCommand),
@@ -269,6 +274,21 @@ enum VmCommand {
         /// The copy's name.
         name: String,
     },
+    /// Write the disk of a stopped VM into one new file, for a backup,
+    /// another computer or another program. What comes from its template is
+    /// in the file; its snapshots, settings, UEFI variables and TPM are not.
+    /// Everything on the disk is, logins and keys too. `avm vm import` reads
+    /// the file back. Ctrl+C cancels the export.
+    Export {
+        /// The VM, by name or id.
+        vm: String,
+        /// The new file. Its ending says the format: `.qcow2` (QEMU, A-VM),
+        /// `.vmdk` (VMware, VirtualBox) or `.vhdx` (Hyper-V).
+        file: PathBuf,
+        /// The format, for a file with another ending.
+        #[arg(long, value_parser = ["qcow2", "vmdk", "vhdx"])]
+        format: Option<String>,
+    },
     /// Start a VM and wait until it runs.
     Start {
         /// VM name or id.
@@ -340,6 +360,77 @@ enum VmCommand {
         /// (a VM that was just started), at most 1800.
         #[arg(long)]
         wait: Option<u32>,
+    },
+    /// Save a picture of a running VM's screen as a PNG file. Waits until
+    /// the screen stands still.
+    Screenshot {
+        /// VM name or id.
+        vm: String,
+        /// The picture; its name ends in `.png`. A file that is there is
+        /// replaced.
+        file: PathBuf,
+        /// Wait at most this many seconds, up to 60, until nothing new has
+        /// shown for a second. 0 takes the picture at once.
+        #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+        wait: u32,
+    },
+    /// Use the mouse and the keyboard of a running VM. The file lists what
+    /// to do, one entry each, in YAML:
+    ///
+    ///   - click: [512, 300]
+    ///   - click: {at: [512, 300], button: right, count: 2, hold: [ctrl]}
+    ///   - click: {picture: save.png}
+    ///   - move: [512, 300]
+    ///   - drag: {from: [400, 78], to: [600, 200]}
+    ///   - scroll: {at: [512, 300], down: 3}
+    ///   - type: "Hello"
+    ///   - keys: [ctrl-s, ret]
+    ///   - wait: 500
+    ///
+    /// Positions are pixels of the picture that `avm vm screenshot` saves.
+    /// `picture` is a small part of such a picture, a PNG file next to this
+    /// one: the click waits until the screen shows it, and goes to its
+    /// middle. Text is typed as on a US keyboard. If one entry makes no
+    /// sense, nothing is done. A picture that does not come, or is in
+    /// several places, ends it there, and so does Ctrl+C: the rest is not
+    /// done.
+    #[command(verbatim_doc_comment)]
+    Input {
+        /// VM name or id.
+        vm: String,
+        /// The file, or `-` for stdin.
+        file: PathBuf,
+        /// How long to wait for the pictures of clicks, all of them
+        /// together. Default 10, at most 60.
+        #[arg(long, value_name = "SECS")]
+        find_secs: Option<u32>,
+    },
+    /// Open the desktop of a running Windows VM from a template, so that
+    /// programs with a window can run. A-VM types the password of the guest
+    /// account at the VM's keyboard; give it on the first line of stdin, as
+    /// for `set-password`. Without one it works if the desktop is open
+    /// already, and in a VM that a coding agent made: there A-VM chooses a
+    /// password of its own.
+    Login {
+        /// VM name or id.
+        vm: String,
+    },
+    /// Start a program on the open desktop of a Windows VM and leave it
+    /// running, as a double click would: a document opens with its program.
+    /// `avm vm login` opens the desktop. For output and an exit code, use
+    /// `avm vm exec`.
+    Open {
+        /// VM name or id.
+        vm: String,
+        /// Working directory in the guest.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Environment variable for the program; repeatable.
+        #[arg(long = "env", value_name = "NAME=VALUE")]
+        env: Vec<String>,
+        /// The program or document, and its arguments.
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        command: Vec<String>,
     },
     /// Pause a running VM (the guest stops executing; memory is kept).
     Pause {
@@ -473,6 +564,37 @@ enum DiskCommand {
 }
 
 #[derive(Subcommand)]
+enum PictureCommand {
+    /// Cut a small part out of a picture and save it as a PNG file, for the
+    /// step `shows` of a suite and for clicks that aim at a picture. Says in
+    /// how many places the picture shows it: a click needs exactly one. Cut
+    /// the inside of a window, without the pointer.
+    Cut {
+        /// The PNG file to write. Missing folders are made.
+        file: PathBuf,
+        /// What to cut, in pixels from the top left corner of the picture.
+        #[arg(long, value_name = "X,Y,WIDTH,HEIGHT")]
+        area: CutArea,
+        /// Cut from a picture of this test run.
+        #[arg(long, required_unless_present = "vm", requires = "picture")]
+        run: Option<String>,
+        /// Cut from the screen of this running VM: from a new picture, or
+        /// from one that `--picture` names.
+        #[arg(long, conflicts_with = "run")]
+        vm: Option<String>,
+        /// With `--run`, one of the `pictures` that `avm --json test show`
+        /// lists; with `--vm`, the `picture_id` that
+        /// `avm --json vm screenshot` returned. A-VM keeps the last three
+        /// of each VM.
+        #[arg(long, value_name = "NAME")]
+        picture: Option<String>,
+        /// Replace the PNG file if it is there.
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum MediaCommand {
     /// List the catalog.
     List,
@@ -543,9 +665,10 @@ enum TestCommand {
         )]
         templates: Vec<(String, String)>,
     },
-    /// Print a report of an ended run in Markdown, for people and CI job
-    /// summaries: targets, steps, failed checks and the last lines of
-    /// failed steps' output.
+    /// Print a report of an ended run, for people and CI job summaries:
+    /// targets, steps, failed checks and the last lines of failed steps'
+    /// output. The HTML report also lies in the run's directory, as
+    /// report.html.
     Report {
         /// Run id or unique prefix.
         run: String,
@@ -614,6 +737,16 @@ enum TestCommand {
         /// Run id or unique prefix.
         run: String,
     },
+    /// Show how the steps of a suite went in its last runs, and which are
+    /// flaky: they passed and did not pass on the same files and the same
+    /// template.
+    History {
+        /// A run of the suite: id or unique prefix.
+        run: String,
+        /// Runs at most.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
     /// Delete an ended run with its logs, artifacts and reports.
     DeleteRun {
         /// Run id or unique prefix.
@@ -628,7 +761,9 @@ enum TestCommand {
 enum McpCommand {
     /// Show whether agents may connect.
     Status,
-    /// Let agents connect through MCP.
+    /// Let agents connect through MCP. They can then use every VM, see the
+    /// screen of the running ones and use its mouse and keyboard. The
+    /// pictures go to the agent's provider.
     Enable,
     /// Refuse agents from their next request on.
     Disable,
@@ -640,7 +775,9 @@ enum McpCommand {
     /// List the directories agents may use besides their project.
     Paths,
     /// Add A-VM to an agent's MCP configuration and let agents connect.
-    /// Backs the file up first and changes only A-VM's `a-vm` entry.
+    /// Backs the file up first and changes only A-VM's `a-vm` entry. Agents
+    /// can then use every VM, see the screen of the running ones and use its
+    /// mouse and keyboard. The pictures go to the agent's provider.
     Install {
         #[command(flatten)]
         target: AgentTarget,
@@ -790,6 +927,9 @@ fn mcp_setup(args: &Args, cmd: &McpCommand) -> Result<(), String> {
     } else {
         setup::plan_uninstall(agent, &scope)?
     };
+    if install && !args.json {
+        eprintln!("note: {}", output::AGENTS_SEE_SCREENS);
+    }
     if dry_run {
         if args.json {
             println!(
@@ -859,6 +999,8 @@ fn mcp_call(cmd: &McpCommand) -> Result<Call, String> {
         McpCommand::Paths | McpCommand::Allow { .. } | McpCommand::Disallow { .. } => {
             output::mcp_paths
         }
+        // `avm mcp enable` says before what agents see.
+        McpCommand::Enable => output::mcp_enabled,
         _ => output::mcp_status,
     };
     Ok(Call {
@@ -878,6 +1020,8 @@ enum SettingsCommand {
     Reset { key: String },
 }
 
+// Parsed once per call; `Create` just has many options.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum TemplateCommand {
     /// List the templates.
@@ -900,6 +1044,13 @@ enum TemplateCommand {
     /// Linux live ISO (`--iso` with `--os linux`): the ISO is copied and
     /// booted once as a check; its VMs boot it live, with an empty disk.
     /// The image or ISO is only read.
+    /// From a template (`--from` with `--setup`): A-VM starts a guest of
+    /// that template, runs the script in it, and keeps the result as a new
+    /// template, for example with a toolchain in it. What the script leaves
+    /// behind is in every VM of the new template: put no secrets into it.
+    /// From a VM (`--from-vm`): a VM made from a template, which you set up
+    /// by hand and turned off, is copied and the copy becomes the template.
+    /// The VM stays as it is; its files are in every VM of the template.
     Create {
         #[arg(long)]
         name: String,
@@ -907,14 +1058,52 @@ enum TemplateCommand {
         #[arg(
             long,
             value_name = "PATH",
-            required_unless_present = "iso",
-            conflicts_with = "iso"
+            required_unless_present_any = ["iso", "from", "from_vm"],
+            conflicts_with_all = ["iso", "from", "from_vm"]
         )]
         image: Option<PathBuf>,
         /// Windows 11: your installation ISO (no license key is used). With
         /// `--os linux`: a Linux live ISO, such as your own distribution's.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["from", "from_vm"])]
         iso: Option<PathBuf>,
+        /// Make it from this template (name or unique id prefix) by running
+        /// the `--setup` script in it. The new template needs that one's
+        /// disk: it cannot be deleted while this one exists.
+        #[arg(long, value_name = "TEMPLATE", requires = "setup")]
+        from: Option<String>,
+        /// Make it from this VM (name or unique id prefix), which must be
+        /// off and come from a template. Its CPUs, memory and disk size
+        /// apply to the VMs of the new template. Everything on its disk gets
+        /// into the template, your own keys and saved logins too. Only the
+        /// guest account's password and, on Linux, A-VM's key and the host
+        /// keys do not.
+        #[arg(
+            long,
+            value_name = "VM",
+            conflicts_with_all = ["from", "firmware", "user", "timeout", "offline"]
+        )]
+        from_vm: Option<String>,
+        /// With `--from`: the script. It runs once in the guest, as the
+        /// guest account, which may use `sudo` (Linux) or is an
+        /// administrator (Windows). It must end with exit code 0 and must
+        /// not restart the guest. At most 28 KiB.
+        #[arg(long, value_name = "PATH", requires = "from")]
+        setup: Option<PathBuf>,
+        /// With `--from`: the script's shell. Default: sh in Linux guests,
+        /// powershell in Windows guests.
+        #[arg(long, requires = "from", value_parser = ["sh", "bash", "powershell"])]
+        shell: Option<String>,
+        /// With `--from`: virtual CPUs of the build and of the template's
+        /// VMs. Default: the other template's.
+        #[arg(long, requires = "from")]
+        vcpus: Option<u32>,
+        /// With `--from`: memory, such as 4G or a number of MiB, as `--vcpus`.
+        #[arg(long, requires = "from", value_name = "SIZE")]
+        memory: Option<String>,
+        /// With `--from`, Linux: size of the disk, such as 40G. Default: 20
+        /// GiB, or the other template's if that is larger.
+        #[arg(long, requires = "from", value_name = "SIZE")]
+        disk: Option<String>,
         /// What the ISO holds: windows11 (default) or linux (a live ISO).
         #[arg(long, value_enum, requires = "iso")]
         os: Option<Os>,
@@ -941,23 +1130,26 @@ enum TemplateCommand {
         #[arg(long, requires = "iso", value_name = "NAME")]
         edition: Option<String>,
         /// Firmware of the build and of VMs made from the template.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "from")]
         firmware: Option<FirmwareKind>,
         /// Guest account A-VM logs in as. Default: avm.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "from")]
         user: Option<String>,
-        /// Seconds the build boot may take.
+        /// Seconds the build boot may take; with `--from`, the script
+        /// (default: 3600).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u32>,
         /// Linux: cut the build guest off the network. It gets the QEMU
-        /// Guest Agent from the pinned package, or none.
+        /// Guest Agent from the pinned package, or none; with `--from`, the
+        /// script runs without a network.
         #[arg(long, conflicts_with = "iso")]
         offline: bool,
         /// Return once the build has started instead of waiting for it.
         #[arg(long)]
         no_wait: bool,
     },
-    /// Delete a template that no VM uses, with its disk.
+    /// Delete a template that no VM and no other template uses, with its
+    /// disk.
     Delete {
         template: String,
         /// End the template's build first if it still runs.
@@ -1001,6 +1193,8 @@ enum RuntimeCommand {
 #[derive(Clone, Copy, ValueEnum)]
 enum ReportFormat {
     Markdown,
+    /// A page for the browser, with the suite's history.
+    Html,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1495,13 +1689,62 @@ fn template_pair(arg: &str) -> Result<(String, String), String> {
     }
 }
 
+/// The request of `avm vm open`.
+fn open_params(
+    vm: &str,
+    cwd: Option<&String>,
+    env: &[String],
+    command: &[String],
+) -> Result<Value, String> {
+    let (program, args) = command.split_first().ok_or("no program given")?;
+    let mut p = json!({
+        "vm": vm,
+        "program": program,
+        "args": args,
+        "env": env_vars(env)?,
+        // The picture has its own command.
+        "screen": false,
+    });
+    if let Some(cwd) = cwd {
+        p["cwd"] = json!(cwd);
+    }
+    Ok(p)
+}
+
+/// `--env NAME=VALUE`, repeatable.
+fn env_vars(env: &[String]) -> Result<Map<String, Value>, String> {
+    env.iter()
+        .map(|e| {
+            let (name, value) = e
+                .split_once('=')
+                .ok_or_else(|| format!("--env {e:?}: expected NAME=VALUE"))?;
+            Ok((name.to_owned(), json!(value)))
+        })
+        .collect()
+}
+
+/// The password on a line of stdin.
+fn password_of(line: &str) -> &str {
+    // Windows PowerShell 5.1 in a UTF-8 console starts what it pipes with a
+    // byte order mark.
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    let password = line.strip_suffix('\n').unwrap_or(line);
+    password.strip_suffix('\r').unwrap_or(password)
+}
+
 /// The password for `vm set-password` and `template create --login`: the
 /// first line of stdin, without its line break. At a terminal, asks first.
 fn read_password() -> Result<String, String> {
+    read_password_or_none("Password (shown as you type): ")?
+        .ok_or_else(|| "no password: give it on the first line of stdin".into())
+}
+
+/// The same, where an empty line or an empty stdin means none.
+fn read_password_or_none(question: &str) -> Result<Option<String>, String> {
     use std::io::{BufRead, IsTerminal, Write};
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        eprint!("Password (shown as you type): ");
+        eprint!("{question}");
         let _ = std::io::stderr().flush();
     }
     let mut line = String::new();
@@ -1509,15 +1752,8 @@ fn read_password() -> Result<String, String> {
         .lock()
         .read_line(&mut line)
         .map_err(|e| format!("cannot read the password from stdin: {e}"))?;
-    // Windows PowerShell 5.1 in a UTF-8 console starts what it pipes with a
-    // byte order mark.
-    let line = line.strip_prefix('\u{feff}').unwrap_or(&line);
-    let password = line.strip_suffix('\n').unwrap_or(line);
-    let password = password.strip_suffix('\r').unwrap_or(password);
-    if password.is_empty() {
-        return Err("no password: give it on the first line of stdin".into());
-    }
-    Ok(password.to_owned())
+    let password = password_of(&line);
+    Ok((!password.is_empty()).then(|| password.to_owned()))
 }
 
 fn vm_call(cmd: &VmCommand) -> Result<Call, String> {
@@ -1740,6 +1976,11 @@ fn vm_call(cmd: &VmCommand) -> Result<Call, String> {
         }
         VmCommand::Snapshot(cmd) => snapshot_call(cmd)?,
         VmCommand::Clone { .. } => unreachable!("`vm clone` is handled in run"),
+        VmCommand::Screenshot { .. } => unreachable!("`vm screenshot` is handled in run"),
+        VmCommand::Input { .. } => unreachable!("`vm input` is handled in run"),
+        VmCommand::Login { .. } => unreachable!("`vm login` is handled in run"),
+        VmCommand::Open { .. } => unreachable!("`vm open` is handled in run"),
+        VmCommand::Export { .. } => unreachable!("`vm export` is handled in run"),
         VmCommand::Start { vm } => Call {
             method: "vm.start",
             params: json!({ "vm": vm }),
@@ -2009,8 +2250,25 @@ fn template_call_reading(
             user,
             timeout,
             offline,
+            from,
+            from_vm,
+            setup,
+            shell,
+            vcpus,
+            memory,
+            disk,
             no_wait: _,
         } => {
+            // clap drops `requires = "from"` next to what conflicts with it.
+            if from.is_none()
+                && (setup.is_some()
+                    || shell.is_some()
+                    || vcpus.is_some()
+                    || memory.is_some()
+                    || disk.is_some())
+            {
+                return Err("--setup, --shell, --vcpus, --memory and --disk go with --from".into());
+            }
             if edition.is_some() && iso.is_none() {
                 return Err("--edition needs --iso (Windows templates)".into());
             }
@@ -2039,6 +2297,25 @@ fn template_call_reading(
             }
             let mut p = Map::new();
             p.insert("name".into(), json!(name));
+            if let (Some(from), Some(setup)) = (from, setup) {
+                p.insert("from".into(), json!(from));
+                p.insert("setup".into(), json!(absolute(setup)?));
+                if let Some(shell) = shell {
+                    p.insert("shell".into(), json!(shell));
+                }
+                if let Some(n) = vcpus {
+                    p.insert("vcpus".into(), json!(n));
+                }
+                if let Some(size) = memory {
+                    p.insert("memory_mib".into(), json!(memory_mib(size)?));
+                }
+                if let Some(size) = disk {
+                    p.insert("disk_size_bytes".into(), json!(parse_size(size, "--disk")?));
+                }
+            }
+            if let Some(vm) = from_vm {
+                p.insert("from_vm".into(), json!(vm));
+            }
             if let Some(image) = image {
                 p.insert("image".into(), json!(absolute(image)?));
             }
@@ -2177,7 +2454,43 @@ fn run(args: &Args) -> Result<(), String> {
             force_after_timeout,
             no_wait,
         }) => return stop(args, vm, *timeout, *force_after_timeout, *no_wait),
-        Command::Vm(VmCommand::Clone { vm, name }) => return clone_vm(args, vm, name),
+        Command::Vm(VmCommand::Clone { vm, name }) => {
+            let params = json!({ "vm": vm, "name": name });
+            return copying(args, "vm.clone", params, "copied", output::vm_detail);
+        }
+        Command::Vm(VmCommand::Export { vm, file, format }) => {
+            let mut params = json!({ "vm": vm, "path": absolute(file)? });
+            if let Some(format) = format {
+                params["format"] = json!(format);
+            }
+            return copying(args, "vm.export", params, "exported", output::vm_exported);
+        }
+        Command::Vm(VmCommand::Screenshot { vm, file, wait }) => {
+            return screenshot(args, vm, file, *wait);
+        }
+        Command::Picture(cut) => return cut_picture(args, cut),
+        Command::Vm(VmCommand::Input {
+            vm,
+            file,
+            find_secs,
+        }) => return input(args, vm, file, *find_secs),
+        Command::Vm(VmCommand::Login { vm }) => {
+            let question = "Password (shown as you type; Enter for none): ";
+            let mut params = json!({ "vm": vm, "screen": false });
+            if let Some(password) = read_password_or_none(question)? {
+                params["password"] = json!(password);
+            }
+            return at_the_screen(args, "guest.login", params, output::logged_in);
+        }
+        Command::Vm(VmCommand::Open {
+            vm,
+            cwd,
+            env,
+            command,
+        }) => {
+            let params = open_params(vm, cwd.as_ref(), env, command)?;
+            return at_the_screen(args, "guest.open", params, output::opened);
+        }
         Command::Events => return events(args),
         Command::Runtime(RuntimeCommand::Install { id }) => {
             return runtime_install(args, id.as_deref());
@@ -2275,12 +2588,23 @@ fn run(args: &Args) -> Result<(), String> {
         }),
         Command::Test(TestCommand::Report {
             run,
-            format: ReportFormat::Markdown,
+            format,
             limit_bytes,
-        }) => Some(Call {
-            method: "test.report",
-            params: json!({ "run": run, "limit_bytes": limit_bytes }),
-            print: output::run_report,
+        }) => {
+            let format = match format {
+                ReportFormat::Markdown => "markdown",
+                ReportFormat::Html => "html",
+            };
+            Some(Call {
+                method: "test.report",
+                params: json!({ "run": run, "format": format, "limit_bytes": limit_bytes }),
+                print: output::run_report,
+            })
+        }
+        Command::Test(TestCommand::History { run, limit }) => Some(Call {
+            method: "test.history",
+            params: json!({ "run": run, "limit": limit }),
+            print: output::run_history,
         }),
         Command::Test(
             TestCommand::Run { .. }
@@ -2289,6 +2613,7 @@ fn run(args: &Args) -> Result<(), String> {
             | TestCommand::Init { .. }
             | TestCommand::Fmt { .. },
         ) => unreachable!(),
+        Command::Picture(_) => unreachable!("`picture cut` is handled in run"),
         Command::Console { vm } => Some(Call {
             method: "console.open",
             params: json!({ "vm": vm }),
@@ -2299,7 +2624,12 @@ fn run(args: &Args) -> Result<(), String> {
             params: Value::Null,
             print: output::doctor,
         }),
-        Command::Mcp(cmd) => Some(mcp_call(cmd)?),
+        Command::Mcp(cmd) => {
+            if matches!(cmd, McpCommand::Enable) && !args.json {
+                eprintln!("note: {}", output::AGENTS_SEE_SCREENS);
+            }
+            Some(mcp_call(cmd)?)
+        }
         Command::Audit {
             limit,
             before,
@@ -2408,6 +2738,7 @@ fn run(args: &Args) -> Result<(), String> {
         | Command::Template(_)
         | Command::Runtime(_)
         | Command::Test(_)
+        | Command::Picture(_)
         | Command::Settings(_)
         | Command::Storage
         | Command::Mcp(_)
@@ -2493,13 +2824,6 @@ fn exec_params(
     shell: Option<&String>,
     stream: bool,
 ) -> Result<Value, String> {
-    let mut vars = Map::new();
-    for e in env {
-        let (k, v) = e
-            .split_once('=')
-            .ok_or_else(|| format!("--env {e:?}: expected NAME=VALUE"))?;
-        vars.insert(k.to_owned(), json!(v));
-    }
     let joined;
     let (program, args) = match shell {
         Some(_) => {
@@ -2513,7 +2837,7 @@ fn exec_params(
         "program": program,
         "args": args,
         "timeout_secs": timeout,
-        "env": vars,
+        "env": env_vars(env)?,
         "stream": stream,
     });
     if let Some(cwd) = cwd {
@@ -2748,32 +3072,181 @@ fn snapshot_call(cmd: &SnapshotCommand) -> Result<Call, String> {
     })
 }
 
-/// `avm vm clone`: follows the copy. Ending `avm` cancels it.
-fn clone_vm(args: &Args, vm: &str, name: &str) -> Result<(), String> {
+/// A call that copies a disk and reports `<method>_progress`: shows the
+/// percentage (`done` is the word for it), then prints the result.
+fn copying(
+    args: &Args,
+    method: &str,
+    params: Value,
+    done: &str,
+    print: fn(&Value),
+) -> Result<(), String> {
     let (mut client, _) = connect(args)?;
     let json = args.json;
     let mut last = 0;
-    let done = client
-        .call_streaming(
-            "vm.clone",
-            json!({ "vm": vm, "name": name }),
-            RUN_SILENCE,
-            &mut |n| {
-                if n.method != "vm.clone_progress" || json {
-                    return;
-                }
-                let percent = n.params["percent"].as_f64().unwrap_or(0.0) as u64;
-                if percent >= last + 10 {
-                    eprintln!("copied {percent} %");
-                    last = percent;
-                }
-            },
-        )
+    let result = client
+        .call_streaming(method, params, RUN_SILENCE, &mut |n| {
+            if n.method.strip_suffix("_progress") != Some(method) || json {
+                return;
+            }
+            let percent = n.params["percent"].as_f64().unwrap_or(0.0) as u64;
+            if percent >= last + 10 {
+                eprintln!("{done} {percent} %");
+                last = percent;
+            }
+        })
         .map_err(describe)?;
     if json {
+        println!("{result:#}");
+    } else {
+        print(&result);
+    }
+    Ok(())
+}
+
+/// The longest silence of the methods around a VM's screen, which tell
+/// several times a second that they go on.
+const SCREEN_SILENCE: Duration = Duration::from_secs(60);
+
+/// `avm picture cut`.
+fn cut_picture(args: &Args, cut: &PictureCommand) -> Result<(), String> {
+    let PictureCommand::Cut {
+        file,
+        area,
+        run,
+        vm,
+        picture,
+        replace,
+    } = cut;
+    // `avmd` says so, too, but with a VM only after it took a picture.
+    named_png(file)?;
+    if !replace && file.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} already exists; choose another name, or use --replace",
+            file.display()
+        ));
+    }
+    let file = absolute(file)?;
+    let (mut client, _) = connect(args)?;
+    let from = match (run, vm, picture) {
+        (Some(run), _, Some(picture)) => json!({ "run": run, "picture": picture }),
+        (_, Some(vm), Some(picture)) => json!({ "vm": vm, "picture": picture }),
+        (_, Some(vm), None) => {
+            let params = json!({ "vm": vm });
+            let seen = client
+                .call_streaming("vm.screen", params, SCREEN_SILENCE, &mut |_| {})
+                .map_err(describe)?;
+            let picture = &seen["picture_id"];
+            if picture.is_null() {
+                return Err(format!("VM {vm:?} ended before the picture could be cut"));
+            }
+            json!({ "vm": vm, "picture": picture })
+        }
+        _ => return Err("name a run and one of its pictures, or a VM".into()),
+    };
+    let params = json!({ "from": from, "area": area.0, "file": file, "replace": replace });
+    let mut done = client.call("picture.cut", params).map_err(describe)?;
+    if let Some(fields) = done.as_object_mut() {
+        fields.remove("png_base64");
+    }
+    if args.json {
         println!("{done:#}");
     } else {
-        output::vm_detail(&done);
+        output::excerpt(&done);
+    }
+    Ok(())
+}
+
+fn named_png(file: &Path) -> Result<(), String> {
+    match file.extension() {
+        Some(e) if e.eq_ignore_ascii_case("png") => Ok(()),
+        _ => Err(format!(
+            "the picture is a PNG: {:?} does not end in .png",
+            file.display().to_string()
+        )),
+    }
+}
+
+/// `x,y,width,height`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CutArea([u32; 4]);
+
+impl std::str::FromStr for CutArea {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let numbers: Result<Vec<u32>, _> = text.split(',').map(|n| n.trim().parse()).collect();
+        (numbers.ok())
+            .and_then(|n| n.try_into().ok())
+            .map(CutArea)
+            .ok_or_else(|| {
+                "give four numbers in pixels: x,y,width,height, such as 100,40,60,24".to_owned()
+            })
+    }
+}
+
+/// `avm vm screenshot`.
+fn screenshot(args: &Args, vm: &str, file: &Path, wait: u32) -> Result<(), String> {
+    named_png(file)?;
+    let (mut client, _) = connect(args)?;
+    let params = json!({ "vm": vm, "wait_still_secs": wait });
+    let mut seen = client
+        .call_streaming("vm.screen", params, SCREEN_SILENCE, &mut |_| {})
+        .map_err(describe)?;
+    let png = seen
+        .as_object_mut()
+        .and_then(|o| o.remove("png_base64"))
+        .and_then(|v| avm_guest::encoding::base64_decode(v.as_str()?))
+        .ok_or("avmd sent no picture")?;
+    std::fs::write(file, &png).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    seen["file"] = json!(absolute(file)?);
+    seen["bytes"] = json!(png.len());
+    if args.json {
+        println!("{seen:#}");
+    } else {
+        output::screenshot(&seen);
+    }
+    Ok(())
+}
+
+/// `avm vm input`.
+fn input(args: &Args, vm: &str, file: &Path, find_secs: Option<u32>) -> Result<(), String> {
+    let text = if file == Path::new("-") {
+        std::io::read_to_string(std::io::stdin())
+            .map_err(|e| format!("cannot read the actions from stdin: {e}"))?
+    } else {
+        std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?
+    };
+    // Windows PowerShell 5.1 starts what it pipes with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let actions = avm_test_spec::input::actions_from_yaml(text)?;
+    let mut params = json!({ "vm": vm, "actions": actions, "screen": false });
+    if actions.iter().any(|a| a["click"]["picture"].is_string()) {
+        // Relative paths start where the file is; from stdin, here.
+        params["base_dir"] = json!(absolute(file)?.parent());
+    }
+    if let Some(secs) = find_secs {
+        params["find_secs"] = json!(secs);
+    }
+    at_the_screen(args, "vm.input", params, output::input_done)
+}
+
+/// Calls a method that uses a VM's screen, and prints its result. Ctrl+C
+/// ends it: `avmd` notices that nobody waits any more.
+fn at_the_screen(
+    args: &Args,
+    method: &str,
+    params: Value,
+    print: fn(&Value),
+) -> Result<(), String> {
+    let (mut client, _) = connect(args)?;
+    let done = client
+        .call_streaming(method, params, SCREEN_SILENCE, &mut |_| {})
+        .map_err(describe)?;
+    if args.json {
+        println!("{done:#}");
+    } else {
+        print(&done);
     }
     Ok(())
 }
@@ -2847,7 +3320,27 @@ fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("-")
 }
 
+/// The stack `avm` runs on. Windows gives the main thread 1 MiB, and in a
+/// debug build clap needs more than that to set up all of A-VM's commands.
+/// This is what Linux gives it.
+const STACK_BYTES: usize = 8 << 20;
+
 fn main() -> ExitCode {
+    let main = std::thread::Builder::new()
+        .name("avm".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run_command);
+    match main {
+        // A panic has said why; 101 is what it ends a program with.
+        Ok(thread) => thread.join().unwrap_or(ExitCode::from(101)),
+        Err(e) => {
+            eprintln!("avm: cannot start: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_command() -> ExitCode {
     let args = Args::parse();
     if matches!(
         args.command,
@@ -3040,6 +3533,97 @@ mod tests {
     }
 
     #[test]
+    fn open_takes_a_program_with_its_arguments_and_environment() {
+        let args = Args::try_parse_from([
+            "avm",
+            "vm",
+            "open",
+            "web",
+            "--cwd",
+            "work",
+            "--env",
+            "A=1=2",
+            "--",
+            "notepad.exe",
+            "a b.txt",
+            "--flag",
+        ])
+        .unwrap();
+        let Command::Vm(VmCommand::Open {
+            vm,
+            cwd,
+            env,
+            command,
+        }) = &args.command
+        else {
+            panic!("not open")
+        };
+        assert_eq!(
+            open_params(vm, cwd.as_ref(), env, command).unwrap(),
+            json!({"vm": "web", "program": "notepad.exe", "args": ["a b.txt", "--flag"],
+                   "cwd": "work", "env": {"A": "1=2"}, "screen": false})
+        );
+        assert!(Args::try_parse_from(["avm", "vm", "open", "web"]).is_err());
+        assert!(open_params("v", None, &["NOEQ".into()], &["x".into()]).is_err());
+    }
+
+    #[test]
+    fn a_cut_names_its_picture_and_four_numbers() {
+        let parse = |more: &[&str]| {
+            let args = ["avm", "picture", "cut", "ok.png", "--area"];
+            Args::try_parse_from(args.iter().chain(more))
+        };
+        for more in [
+            &["100,40,60,24", "--vm", "web"][..],
+            &["100, 40, 60, 24", "--vm", "web", "--picture", "3fa2c1d0"],
+            &[
+                "100,40,60,24",
+                "--run",
+                "4c85",
+                "--picture",
+                "a.png",
+                "--replace",
+            ],
+        ] {
+            let args = parse(more).unwrap_or_else(|e| panic!("{more:?}: {e}"));
+            let Command::Picture(PictureCommand::Cut { area, .. }) = args.command else {
+                panic!("not a cut")
+            };
+            assert_eq!(area, CutArea([100, 40, 60, 24]));
+        }
+        for more in [
+            &["100,40,60,24"][..],
+            &["100,40,60,24", "--run", "4c85"],
+            &[
+                "100,40,60,24",
+                "--run",
+                "4c85",
+                "--vm",
+                "web",
+                "--picture",
+                "a.png",
+            ],
+            &["100,40,60", "--vm", "web"],
+            &["-1,40,60,24", "--vm", "web"],
+        ] {
+            assert!(parse(more).is_err(), "{more:?}");
+        }
+    }
+
+    #[test]
+    fn a_password_is_the_first_line_without_its_break() {
+        for (line, password) in [
+            ("pw\n", "pw"),
+            ("pw\r\n", "pw"),
+            ("\u{feff} p w ", " p w "),
+            ("\n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(password_of(line), password, "{line:?}");
+        }
+    }
+
+    #[test]
     fn memory_accepts_units_and_plain_mib() {
         assert_eq!(memory_mib("4096"), Ok(4096));
         assert_eq!(memory_mib("4G"), Ok(4096));
@@ -3224,6 +3808,117 @@ mod tests {
             Args::try_parse_from([&base[..], &["--login", "u", "--ready-text", "x"]].concat())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn template_create_from_a_template() {
+        let base = [
+            "avm", "template", "create", "--name", "deb-rust", "--from", "deb", "--setup",
+            "rust.sh",
+        ];
+        let c = call_of(&base).unwrap();
+        assert_eq!(c.method, "template.create");
+        assert_eq!(c.params["from"], "deb");
+        let setup = PathBuf::from(c.params["setup"].as_str().unwrap());
+        assert!(
+            setup.is_absolute() && setup.ends_with("rust.sh"),
+            "{setup:?}"
+        );
+        // The guest system is the parent's.
+        for key in [
+            "guest_os",
+            "shell",
+            "vcpus",
+            "memory_mib",
+            "disk_size_bytes",
+        ] {
+            assert!(c.params.get(key).is_none(), "{key}");
+        }
+        let more = [
+            "--shell",
+            "bash",
+            "--vcpus",
+            "4",
+            "--memory",
+            "4G",
+            "--disk",
+            "30G",
+            "--timeout",
+            "600",
+            "--offline",
+        ];
+        let c = call_of(&[&base[..], &more].concat()).unwrap();
+        assert_eq!(c.params["shell"], "bash");
+        assert_eq!(c.params["vcpus"], 4);
+        assert_eq!(c.params["memory_mib"], 4096);
+        assert_eq!(c.params["disk_size_bytes"], 30u64 << 30);
+        assert_eq!(c.params["build_timeout_secs"], 600);
+        assert_eq!(c.params["offline"], true);
+
+        let refused = |argv: &[&str]| assert!(Args::try_parse_from(argv).is_err(), "{argv:?}");
+        refused(&base[..7]);
+        for extra in [
+            ["--image", "d.qcow2"],
+            ["--iso", "d.iso"],
+            ["--firmware", "uefi"],
+            ["--user", "me"],
+            ["--shell", "cmd"],
+        ] {
+            refused(&[&base[..], &extra].concat());
+        }
+        let image = [
+            "avm", "template", "create", "--name", "d", "--image", "d.qcow2",
+        ];
+        for extra in [["--setup", "x.sh"], ["--vcpus", "2"], ["--disk", "30G"]] {
+            // clap or the command itself says that it goes with --from.
+            let argv = [&image[..], &extra].concat();
+            let e = match Args::try_parse_from(&argv) {
+                Err(e) => e.to_string(),
+                Ok(_) => call_of(&argv).err().unwrap_or_default(),
+            };
+            assert!(e.contains("--from"), "{argv:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn template_create_from_a_vm() {
+        let base = [
+            "avm",
+            "template",
+            "create",
+            "--name",
+            "mine",
+            "--from-vm",
+            "work",
+        ];
+        let c = call_of(&base).unwrap();
+        assert_eq!(c.method, "template.create");
+        assert_eq!(c.params, json!({"name": "mine", "from_vm": "work"}));
+        // Everything comes from the VM.
+        for extra in [
+            &["--image", "d.qcow2"][..],
+            &["--iso", "d.iso"],
+            &["--from", "deb", "--setup", "x.sh"],
+            &["--setup", "x.sh"],
+            &["--vcpus", "2"],
+            &["--firmware", "uefi"],
+            &["--user", "me"],
+            &["--timeout", "600"],
+            &["--offline"],
+        ] {
+            let argv = [&base[..], extra].concat();
+            let refused = Args::try_parse_from(&argv).is_err() || call_of(&argv).is_err();
+            assert!(refused, "{argv:?}");
+        }
+    }
+
+    /// The call of a `template` command line.
+    fn call_of(argv: &[&str]) -> Result<Call, String> {
+        let args = Args::try_parse_from(argv).unwrap();
+        let Command::Template(cmd) = &args.command else {
+            panic!("not a template command")
+        };
+        template_call(cmd)
     }
 
     #[test]

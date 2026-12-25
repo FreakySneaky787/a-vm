@@ -116,7 +116,7 @@ fn settings_are_read_and_changed_through_avmd() {
         .iter()
         .map(|s| s["key"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(keys.len(), 5);
+    assert_eq!(keys.len(), 6);
     assert_eq!(list[0]["value"], 2);
     let set = cli
         .call(
@@ -150,7 +150,7 @@ fn the_suite_schema_and_persistent_runs_through_avmd() {
     let avmd = TestAvmd::start("sch", None);
     let mut cli = avmd.client(ClientKind::Cli);
     let schema = cli.call("test.schema", json!(null)).unwrap();
-    assert_eq!(schema["properties"]["schema"]["enum"], json!([1, 2, 3]));
+    assert_eq!(schema["properties"]["schema"]["enum"], json!([1, 2, 3, 4]));
     assert_eq!(
         schema["$schema"],
         "https://json-schema.org/draft/2020-12/schema"

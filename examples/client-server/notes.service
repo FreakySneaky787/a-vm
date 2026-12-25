@@ -1,0 +1,11 @@
+[Unit]
+Description=Note server
+After=network.target
+
+[Service]
+User=avm
+WorkingDirectory=/home/avm/notes
+ExecStart=/usr/bin/python3 server.py notes.txt
+
+[Install]
+WantedBy=multi-user.target

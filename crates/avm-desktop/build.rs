@@ -26,6 +26,7 @@ fn main() {
             "avmd_cancel_stream",
             "open_console_window",
             "open_run_folder",
+            "open_run_report",
             "read_suite_file",
             "write_suite_file",
             "replace_older_avmd",

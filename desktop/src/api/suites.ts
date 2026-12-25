@@ -47,27 +47,62 @@ export interface Step {
   serial?: string;
   /** Schema 2: wait until this regular expression matches the serial output. */
   serial_matches?: string;
-  /** Schema 2: save the screen as `screenshot-<name>.png` with the artifacts. */
+  /** Schema 2: save the screen as `screenshot-<name>.png` (with `on`: `screenshot-<helper>-<name>.png`) with the artifacts. */
   screenshot?: string;
   /** Schema 2: press these keys (QEMU key names such as `ret`, `esc`, `f2`). */
   keys?: string[];
-  /** Schema 2, with `keys`: first wait until the screen stands still. */
+  /** With `keys`, and in schema 4 with `screenshot` and `input`: first wait
+   * until the screen stands still. */
   when_still?: boolean;
   /** Schema 3: turn the VM off, take its ISO out and start it from its disk. */
   boot?: "disk";
+  /** Schema 4: breaks or repairs the VM's connection to the test network. */
+  network?: NetworkFault;
+  /** Schema 4: takes the VM its power, or gives it back. */
+  power?: "cut" | "restore";
+  /** Schema 4: open the desktop of the template's account. */
+  login?: "desktop";
+  /** Schema 4: start this program with its arguments on the desktop. */
+  open?: string[];
+  /** Schema 4: what the mouse and the keyboard do. */
+  input?: ScreenAction[];
+  /** Schema 4: wait until the screen shows what is in this PNG file. */
+  shows?: string;
+  /** Schema 4: the helper it runs on; without it the target's own VM. */
+  on?: string;
 }
 
-/** Suite schema 1 as `test.parse` gives it (ADR-0023). */
+/** One thing that the mouse or the keyboard does, such as
+ * `{click: [512, 300]}`. avmd says what is wrong with it. */
+export type ScreenAction = unknown;
+
+/** A slow network: each packet waits, and some of a hundred are lost. */
+export type NetworkFault = "cut" | "restore" | { delay_ms?: number; loss_percent?: number };
+
+/** Schema 4: a further VM that every target gets, next to its own. */
+export interface Helper extends VmSize {
+  name: string;
+  template: string;
+}
+
+/** Schema 4: what a VM has other than its template. */
+export interface VmSize {
+  vcpus?: number;
+  memory_mib?: number;
+}
+
+/** A suite as `test.parse` gives it (ADR-0023). */
 export interface Suite {
   schema: number;
   name: string;
   description?: string;
   project?: { path: string; dest?: string; exclude?: string[] };
-  targets: { template: string; name?: string }[];
+  targets: ({ template: string; name?: string } & VmSize)[];
+  helpers?: Helper[];
   env?: Env;
   setup?: Step[];
   steps: Step[];
-  artifacts?: { path: string; when?: Family }[];
+  artifacts?: { path: string; when?: Family; on?: string }[];
   timeout_secs?: number;
   preserve_on_failure?: boolean;
 }

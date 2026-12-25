@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use avm_qemu::image::{SnapshotAction, change_snapshot, copy_qcow2, snapshot_tags};
+use avm_qemu::image::{SnapshotAction, change_snapshot, copy_qcow2, export_qcow2, snapshot_tags};
 use avm_qemu::{
     RuntimeCache, convert_to_qcow2, create_overlay_sized, create_qcow2, image_info, resize_qcow2,
 };
@@ -43,6 +43,15 @@ pub trait DiskImages: Send + Sync {
         &self,
         source: &Path,
         base: Option<&Path>,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<(), String>;
+    /// Writes the current state of the qcow2 image `source` into the new,
+    /// standalone image `target` of `format`; `progress` as for `copy`.
+    fn export(
+        &self,
+        source: &Path,
+        format: &str,
         target: &Path,
         progress: &mut dyn FnMut(f64) -> bool,
     ) -> Result<(), String>;
@@ -111,5 +120,15 @@ impl DiskImages for QemuImg {
         progress: &mut dyn FnMut(f64) -> bool,
     ) -> Result<(), String> {
         copy_qcow2(&*self.runtime.get()?, source, base, target, progress)
+    }
+
+    fn export(
+        &self,
+        source: &Path,
+        format: &str,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<(), String> {
+        export_qcow2(&*self.runtime.get()?, source, format, target, progress)
     }
 }

@@ -8,6 +8,7 @@ import type { Command } from "./commands";
 import { KEPT_VIEWS, VIEWS, type ViewId } from "./views";
 import { texts } from "./texts";
 import { ThemeContext } from "./ThemeContext";
+import { ViewBoundary } from "./ViewBoundary";
 import { useTheme } from "../theme/theme";
 import "./Shell.css";
 
@@ -80,7 +81,7 @@ export function Shell({
         {banner}
         {VIEWS.filter((v) => v.id === view || opened.includes(v.id)).map((v) => (
           <main key={v.id} className="view" hidden={v.id !== view}>
-            {views[v.id]}
+            <ViewBoundary label={v.label}>{views[v.id]}</ViewBoundary>
           </main>
         ))}
       </div>

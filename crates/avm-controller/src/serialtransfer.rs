@@ -176,7 +176,7 @@ fn serial_upload(
     let (parent, name) = split_guest_path(&req.dest).map_err(ControllerError::invalid)?;
     let plan = plan_upload(&req.source, &name, &req.exclude)?;
     check_size(&plan)?;
-    let tar = write_tar(&plan.entries, Vec::new(), &mut || {})
+    let (tar, content) = write_tar(&plan.entries, Vec::new(), &mut || {})
         .map_err(|e| ControllerError::Failed(e.into_message()))?;
     // Many small files: their headers count, too.
     check_total(tar.len() as u64)?;
@@ -195,7 +195,7 @@ fn serial_upload(
     if code != 0 {
         return Err(guest_failed(code, &stderr));
     }
-    Ok(plan.into_result(vm_id.to_owned(), started.elapsed().as_secs_f64()))
+    Ok(plan.into_result(vm_id.to_owned(), content, started.elapsed().as_secs_f64()))
 }
 
 fn serial_download(

@@ -9,7 +9,7 @@ pub mod rfb;
 mod boot_iso;
 #[allow(unused_imports)]
 pub use boot_iso::{
-    BOOT_DISK_MESSAGE, BOOT_ISO_MESSAGE, boot_iso, disk_boot_sector, installer_iso,
+    BOOT_DISK_MESSAGE, BOOT_ISO_MESSAGE, boot_iso, disk_boot_sector, installer_iso, typing_iso,
 };
 
 use std::path::{Path, PathBuf};
@@ -253,6 +253,29 @@ impl TestAvmd {
 
     pub fn data_dir(&self) -> &Path {
         &self.data
+    }
+}
+
+/// A directory beside the test's runtime directory, removed on drop. That
+/// one is A-VM's own, so agents and excerpts have to stay out of it.
+#[allow(dead_code)]
+pub struct Beside(pub PathBuf);
+
+#[allow(dead_code)]
+impl Beside {
+    pub fn new(avmd: &TestAvmd, suffix: &str) -> Beside {
+        let mut name = avmd.dir.root().as_os_str().to_owned();
+        name.push(suffix);
+        let dir = PathBuf::from(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Beside(dir)
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

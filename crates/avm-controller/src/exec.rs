@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use avm_domain::GuestProfile;
@@ -32,7 +32,7 @@ use avm_guest::{
 use serde::{Deserialize, Serialize};
 
 use crate::Caller;
-use crate::guest::GuestTarget;
+use crate::guest::{GuestChannel, GuestTarget};
 use crate::{Controller, ControllerError, Live, Result, ssh_failure_reason, vm_target};
 
 /// Output kept per stream for the result; more is streamed only.
@@ -259,10 +259,23 @@ fn check_request(req: &GuestExec) -> Result<(u32, Vec<(String, String)>)> {
             )));
         }
     }
-    let words = std::iter::once(&req.program)
-        .chain(&req.args)
-        .chain(req.cwd.iter())
-        .chain(req.env.values());
+    check_words(
+        std::iter::once(&req.program)
+            .chain(&req.args)
+            .chain(req.cwd.iter())
+            .chain(req.env.values()),
+    )?;
+    Ok((
+        timeout,
+        req.env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    ))
+}
+
+/// What a command consists of can be sent to a guest.
+pub(crate) fn check_words<'a>(words: impl Iterator<Item = &'a String>) -> Result<()> {
     let mut total = 0;
     for word in words {
         if word.contains('\0') {
@@ -277,13 +290,7 @@ fn check_request(req: &GuestExec) -> Result<(u32, Vec<(String, String)>)> {
             "the command is {total} bytes long; at most {MAX_COMMAND_BYTES} are allowed"
         )));
     }
-    Ok((
-        timeout,
-        req.env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-    ))
+    Ok(())
 }
 
 impl Live {
@@ -302,6 +309,204 @@ impl Drop for Registered<'_> {
     fn drop(&mut self) {
         self.live.execs().remove(&self.exec_id);
     }
+}
+
+/// Runs one command over `channel` until it ends, times out or is cancelled.
+/// `alive` says whether the guest still runs once the session broke off.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_session(
+    channel: &dyn GuestChannel,
+    alive: &dyn Fn() -> bool,
+    exec_id: &str,
+    vm_id: &str,
+    req: &GuestExec,
+    target: &GuestTarget,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_event: &mut dyn FnMut(&ExecEvent) -> bool,
+) -> std::result::Result<ExecResult, String> {
+    let windows = target.profile == GuestProfile::Windows;
+    let (command, header) = if windows {
+        let script;
+        let command = match req.shell {
+            Some(ExecShell::Bash) => {
+                script = avm_guest::windows_bash_script(&req.program);
+                WindowsCommand::PowerShell { script: &script }
+            }
+            Some(_) => {
+                script = avm_guest::windows_powershell_script(&req.program);
+                WindowsCommand::PowerShell { script: &script }
+            }
+            None => WindowsCommand::Program {
+                program: &req.program,
+                args: &req.args,
+            },
+        };
+        let op = windows_exec_op(&command, req.cwd.as_deref(), env);
+        (op.command, Some(op.header))
+    } else if req.shell == Some(ExecShell::Bash) {
+        let args = [
+            "-c".to_owned(),
+            avm_guest::LINUX_BASH_WRAPPER.to_owned(),
+            "avm-bash".to_owned(),
+            req.program.clone(),
+        ];
+        let command = linux_exec_command("/bin/sh", &args, req.cwd.as_deref(), env);
+        (command, None)
+    } else if req.shell.is_some() {
+        let args = ["-c".to_owned(), req.program.clone()];
+        let command = linux_exec_command("/bin/sh", &args, req.cwd.as_deref(), env);
+        (command, None)
+    } else {
+        let command = linux_exec_command(&req.program, &req.args, req.cwd.as_deref(), env);
+        (command, None)
+    };
+    let started = Instant::now();
+    let mut process = channel.spawn(target, &command)?;
+    // A Windows guest reads the command from the session's stdin. The
+    // input then stays open here until the command is over: its end is
+    // what stops the command in the guest.
+    let _input = match header {
+        Some(header) => {
+            let mut input = process.take_input().ok_or("the SSH session has no input")?;
+            if let Err(e) = input.write_all(&header).and_then(|()| input.flush()) {
+                process.kill();
+                return Err(format!("cannot send the command to the guest: {e}"));
+            }
+            Some(input)
+        }
+        None => None,
+    };
+    let mut gone = !on_event(&ExecEvent::Started {
+        exec_id: exec_id.to_owned(),
+    });
+
+    let (stdout, stderr) = process.take_output();
+    let (tx, rx) = mpsc::channel::<(OutputStream, Vec<u8>)>();
+    for (stream, mut pipe) in [
+        (OutputStream::Stdout, stdout),
+        (OutputStream::Stderr, stderr),
+    ] {
+        let tx = tx.clone();
+        std::thread::Builder::new()
+            .name(format!("exec-{}-{stream:?}", &exec_id[..8]))
+            .spawn(move || {
+                let mut buf = vec![0; CHUNK];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send((stream, buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start an output thread: {e}"))?;
+    }
+    drop(tx);
+
+    let mut out = Collected::new();
+    let mut err = Collected::new();
+    let mut ended: Option<ExecOutcome> = None;
+    let mut drain_until: Option<Instant> = None;
+    let mut last_progress = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((stream, data)) => {
+                match stream {
+                    OutputStream::Stdout => out.add(&data),
+                    OutputStream::Stderr => err.add(&data),
+                }
+                if req.stream && !gone {
+                    gone = !on_event(&ExecEvent::Output {
+                        exec_id: exec_id.to_owned(),
+                        stream,
+                        data,
+                    });
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // Both pipes closed: the session is over.
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if ended.is_none() {
+            let why = if cancel.load(Ordering::SeqCst) {
+                Some(ExecOutcome::Cancelled)
+            } else if gone {
+                Some(ExecOutcome::Disconnected)
+            } else if started.elapsed() >= timeout {
+                Some(ExecOutcome::TimedOut)
+            } else {
+                // A VM that stops takes the session along, which
+                // closes the pipes and ends this loop.
+                None
+            };
+            if let Some(why) = why {
+                process.kill();
+                ended = Some(why);
+                drain_until = Some(Instant::now() + DRAIN_GRACE);
+            }
+        }
+        if drain_until.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        if req.stream && !gone && last_progress.elapsed() >= PROGRESS_EVERY {
+            last_progress = Instant::now();
+            gone = !on_event(&ExecEvent::Progress {
+                exec_id: exec_id.to_owned(),
+                seconds: started.elapsed().as_secs(),
+                stdout_bytes: out.bytes,
+                stderr_bytes: err.bytes,
+            });
+        }
+    }
+
+    let exit_code = match ended {
+        Some(_) => {
+            process.kill();
+            None
+        }
+        None => {
+            // The pipes are closed; the process ends right after.
+            let deadline = Instant::now() + DRAIN_GRACE;
+            loop {
+                match process.try_wait()? {
+                    Some(code) => break code,
+                    None if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    None => {
+                        process.kill();
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+    if ended.is_none() && exit_code == Some(255) {
+        // 255 is also how OpenSSH reports its own failure.
+        let text = String::from_utf8_lossy(&err.kept);
+        let reason = ssh_failure_reason(&text, &target.user);
+        if !reason.starts_with("SSH to the guest failed") {
+            return Err(reason);
+        }
+    }
+    if ended.is_none() && exit_code.is_none() && !alive() {
+        return Err("the VM stopped while the command ran".into());
+    }
+    let include = !req.stream;
+    Ok(ExecResult {
+        exec_id: exec_id.to_owned(),
+        vm_id: vm_id.to_owned(),
+        outcome: ended.unwrap_or(ExecOutcome::Exited),
+        exit_code: if ended.is_none() { exit_code } else { None },
+        seconds: started.elapsed().as_secs_f64(),
+        stdout: out.view(include),
+        stderr: err.view(include),
+    })
 }
 
 impl Controller {
@@ -348,7 +553,10 @@ impl Controller {
             live: &self.live,
             exec_id: exec_id.clone(),
         };
-        let outcome = self.run_exec(
+        let alive = || self.live.guest_run(&vm_id).is_some();
+        let outcome = run_session(
+            &*self.channel,
+            &alive,
             &exec_id,
             &vm_id,
             req,
@@ -425,201 +633,6 @@ impl Controller {
             _ => {}
         }
         Ok((vm_id, target, timeout, env))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_exec(
-        &self,
-        exec_id: &str,
-        vm_id: &str,
-        req: &GuestExec,
-        target: &GuestTarget,
-        env: &[(String, String)],
-        timeout: Duration,
-        cancel: &AtomicBool,
-        on_event: &mut dyn FnMut(&ExecEvent) -> bool,
-    ) -> std::result::Result<ExecResult, String> {
-        let windows = target.profile == GuestProfile::Windows;
-        let (command, header) = if windows {
-            let script;
-            let command = match req.shell {
-                Some(ExecShell::Bash) => {
-                    script = avm_guest::windows_bash_script(&req.program);
-                    WindowsCommand::PowerShell { script: &script }
-                }
-                Some(_) => {
-                    script = avm_guest::windows_powershell_script(&req.program);
-                    WindowsCommand::PowerShell { script: &script }
-                }
-                None => WindowsCommand::Program {
-                    program: &req.program,
-                    args: &req.args,
-                },
-            };
-            let op = windows_exec_op(&command, req.cwd.as_deref(), env);
-            (op.command, Some(op.header))
-        } else if req.shell == Some(ExecShell::Bash) {
-            let args = [
-                "-c".to_owned(),
-                avm_guest::LINUX_BASH_WRAPPER.to_owned(),
-                "avm-bash".to_owned(),
-                req.program.clone(),
-            ];
-            let command = linux_exec_command("/bin/sh", &args, req.cwd.as_deref(), env);
-            (command, None)
-        } else if req.shell.is_some() {
-            let args = ["-c".to_owned(), req.program.clone()];
-            let command = linux_exec_command("/bin/sh", &args, req.cwd.as_deref(), env);
-            (command, None)
-        } else {
-            let command = linux_exec_command(&req.program, &req.args, req.cwd.as_deref(), env);
-            (command, None)
-        };
-        let started = Instant::now();
-        let mut process = self.channel.spawn(target, &command)?;
-        // A Windows guest reads the command from the session's stdin. The
-        // input then stays open here until the command is over: its end is
-        // what stops the command in the guest.
-        let _input = match header {
-            Some(header) => {
-                let mut input = process.take_input().ok_or("the SSH session has no input")?;
-                if let Err(e) = input.write_all(&header).and_then(|()| input.flush()) {
-                    process.kill();
-                    return Err(format!("cannot send the command to the guest: {e}"));
-                }
-                Some(input)
-            }
-            None => None,
-        };
-        let mut gone = !on_event(&ExecEvent::Started {
-            exec_id: exec_id.to_owned(),
-        });
-
-        let (stdout, stderr) = process.take_output();
-        let (tx, rx) = channel::<(OutputStream, Vec<u8>)>();
-        for (stream, mut pipe) in [
-            (OutputStream::Stdout, stdout),
-            (OutputStream::Stderr, stderr),
-        ] {
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name(format!("exec-{}-{stream:?}", &exec_id[..8]))
-                .spawn(move || {
-                    let mut buf = vec![0; CHUNK];
-                    loop {
-                        match pipe.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if tx.send((stream, buf[..n].to_vec())).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| format!("cannot start an output thread: {e}"))?;
-        }
-        drop(tx);
-
-        let mut out = Collected::new();
-        let mut err = Collected::new();
-        let mut ended: Option<ExecOutcome> = None;
-        let mut drain_until: Option<Instant> = None;
-        let mut last_progress = Instant::now();
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((stream, data)) => {
-                    match stream {
-                        OutputStream::Stdout => out.add(&data),
-                        OutputStream::Stderr => err.add(&data),
-                    }
-                    if req.stream && !gone {
-                        gone = !on_event(&ExecEvent::Output {
-                            exec_id: exec_id.to_owned(),
-                            stream,
-                            data,
-                        });
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                // Both pipes closed: the session is over.
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            if ended.is_none() {
-                let why = if cancel.load(Ordering::SeqCst) {
-                    Some(ExecOutcome::Cancelled)
-                } else if gone {
-                    Some(ExecOutcome::Disconnected)
-                } else if started.elapsed() >= timeout {
-                    Some(ExecOutcome::TimedOut)
-                } else {
-                    // A VM that stops takes the session along, which
-                    // closes the pipes and ends this loop.
-                    None
-                };
-                if let Some(why) = why {
-                    process.kill();
-                    ended = Some(why);
-                    drain_until = Some(Instant::now() + DRAIN_GRACE);
-                }
-            }
-            if drain_until.is_some_and(|d| Instant::now() >= d) {
-                break;
-            }
-            if req.stream && !gone && last_progress.elapsed() >= PROGRESS_EVERY {
-                last_progress = Instant::now();
-                gone = !on_event(&ExecEvent::Progress {
-                    exec_id: exec_id.to_owned(),
-                    seconds: started.elapsed().as_secs(),
-                    stdout_bytes: out.bytes,
-                    stderr_bytes: err.bytes,
-                });
-            }
-        }
-
-        let exit_code = match ended {
-            Some(_) => {
-                process.kill();
-                None
-            }
-            None => {
-                // The pipes are closed; the process ends right after.
-                let deadline = Instant::now() + DRAIN_GRACE;
-                loop {
-                    match process.try_wait()? {
-                        Some(code) => break code,
-                        None if Instant::now() < deadline => {
-                            std::thread::sleep(Duration::from_millis(10))
-                        }
-                        None => {
-                            process.kill();
-                            break None;
-                        }
-                    }
-                }
-            }
-        };
-        if ended.is_none() && exit_code == Some(255) {
-            // 255 is also how OpenSSH reports its own failure.
-            let text = String::from_utf8_lossy(&err.kept);
-            let reason = ssh_failure_reason(&text, &target.user);
-            if !reason.starts_with("SSH to the guest failed") {
-                return Err(reason);
-            }
-        }
-        if ended.is_none() && exit_code.is_none() && self.live.guest_run(vm_id).is_none() {
-            return Err("the VM stopped while the command ran".into());
-        }
-        let include = !req.stream;
-        Ok(ExecResult {
-            exec_id: exec_id.to_owned(),
-            vm_id: vm_id.to_owned(),
-            outcome: ended.unwrap_or(ExecOutcome::Exited),
-            exit_code: if ended.is_none() { exit_code } else { None },
-            seconds: started.elapsed().as_secs_f64(),
-            stdout: out.view(include),
-            stderr: err.view(include),
-        })
     }
 
     /// Ends a running command (`guest.cancel`). Its `guest.exec` call then

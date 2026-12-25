@@ -66,5 +66,5 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   * { transition: none !important; animation: none !important; }
 }
 /* A name that opens something, in a table: looks like a link, is a button. */
-button.link { background: none; border: 0; padding: 0; height: auto; font: inherit; color: var(--color-accent-text); cursor: pointer; }
+button.link { background: none; border: 0; padding: 0; height: auto; font: inherit; text-align: left; color: var(--color-accent-text); cursor: pointer; }
 button.link:hover { text-decoration: underline; }

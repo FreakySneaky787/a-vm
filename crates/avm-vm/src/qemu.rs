@@ -17,10 +17,11 @@ use avm_qemu::qmp::{COMMAND_TIMEOUT, LocalStream};
 use avm_qemu::{
     QemuProcess, QemuRuntime, QmpClient, QmpError, RuntimeCache, SwtpmProcess, UefiLaunch,
     VmResources, connect_local, detect_accelerator, find_in_path, firmware_for, guest_reboot_exits,
-    launch_spec_for,
+    launch::TestNic, launch_spec_for,
 };
+use serde_json::{Value, json};
 
-use crate::machine::{Backend, LaunchRequest, LogFile, Machine, MachineEvent};
+use crate::machine::{Backend, InputEvent, LaunchRequest, LogFile, Machine, MachineEvent};
 
 /// How long QEMU may take to offer QMP after it was started.
 const QMP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -117,6 +118,15 @@ impl Backend for QemuBackend {
             check_socket_path(qga)?;
             remove_stale(qga)?;
             resources.qga_socket = Some(qga.clone());
+        }
+        if let Some(port) = request.test_port {
+            let socket = crate::switch::socket(&request.run_dir);
+            check_socket_path(&socket)?;
+            remove_stale(&socket)?;
+            resources.test_nic = Some(TestNic {
+                socket,
+                mac: avm_domain::testnet::mac(port),
+            });
         }
         resources.append_serial = request.append_serial;
         if request.shell_serial {
@@ -434,6 +444,23 @@ impl QemuMachine {
     }
 }
 
+/// `event` as QMP's `input-send-event` takes it. A pause is no event.
+fn qapi_events(event: &InputEvent) -> Vec<Value> {
+    let abs =
+        |axis: &str, value: u16| json!({ "type": "abs", "data": { "axis": axis, "value": value } });
+    match event {
+        InputEvent::Key { qcode, down } => vec![json!({
+            "type": "key",
+            "data": { "down": down, "key": { "type": "qcode", "data": qcode } }
+        })],
+        InputEvent::Button { button, down } => {
+            vec![json!({ "type": "btn", "data": { "down": down, "button": button } })]
+        }
+        InputEvent::Pointer { x, y } => vec![abs("x", *x), abs("y", *y)],
+        InputEvent::Pause(_) => Vec::new(),
+    }
+}
+
 fn map_event(event: avm_qemu::QmpEvent) -> MachineEvent {
     match event.name.as_str() {
         "STOP" => MachineEvent::Stopped,
@@ -501,6 +528,13 @@ impl Machine for QemuMachine {
         self.qmp()?.send_key(qcode).map_err(|e| e.to_string())
     }
 
+    fn input(&mut self, events: &[InputEvent]) -> Result<(), String> {
+        let events = events.iter().flat_map(qapi_events).collect();
+        self.qmp()?
+            .input_send_event(events)
+            .map_err(|e| e.to_string())
+    }
+
     fn screendump(&mut self, path: &Path) -> Result<(), String> {
         self.qmp()?.screendump_png(path).map_err(|e| e.to_string())
     }
@@ -538,6 +572,10 @@ impl Machine for QemuMachine {
                 "avm-vm: QEMU did not finish its disk writes within {QUIT_TIMEOUT:?}; ending it"
             );
         }
+        self.cut_power()
+    }
+
+    fn cut_power(&mut self) -> Result<String, String> {
         self.process.kill().map(|status| status.to_string())
     }
 
@@ -549,7 +587,34 @@ impl Machine for QemuMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn input_events_become_qapi_events() {
+        let key = InputEvent::Key {
+            qcode: "shift".into(),
+            down: true,
+        };
+        assert_eq!(
+            qapi_events(&key),
+            [json!({"type": "key", "data": {
+                "down": true, "key": {"type": "qcode", "data": "shift"}}})]
+        );
+        assert!(!format!("{key:?}").contains("shift"));
+        assert_eq!(
+            qapi_events(&InputEvent::Button {
+                button: "wheel-up",
+                down: false
+            }),
+            [json!({"type": "btn", "data": {"down": false, "button": "wheel-up"}})]
+        );
+        assert_eq!(
+            qapi_events(&InputEvent::Pointer { x: 0, y: 32767 }),
+            [
+                json!({"type": "abs", "data": {"axis": "x", "value": 0}}),
+                json!({"type": "abs", "data": {"axis": "y", "value": 32767}}),
+            ]
+        );
+    }
 
     fn event(name: &str, data: serde_json::Value) -> avm_qemu::QmpEvent {
         avm_qemu::QmpEvent {

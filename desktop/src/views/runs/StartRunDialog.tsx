@@ -33,6 +33,18 @@ export interface RunForm {
   preserve: boolean;
 }
 
+function FindingList({ of }: { of: SuiteCheck["issues"] }) {
+  return (
+    <ul className="run-checks">
+      {of.map((i, n) => (
+        <li key={n} className="mono">
+          {i.path ? `${i.path}: ${i.message}` : i.message}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** The findings that only say a target's template is missing: such a
  * target is left out, and the others can still run (avmd needs no template
  * for a target that is not chosen). */
@@ -210,18 +222,19 @@ export function StartRunDialog({
             {check && !usable && (
               <div>
                 <p className="issue">{d.invalid}</p>
-                <ul className="run-checks" data-testid="suite-issues">
-                  {check.issues.map((i, n) => (
-                    <li key={n} className="mono">
-                      {i.path ? `${i.path}: ` : ""}
-                      {i.message}
-                    </li>
-                  ))}
-                </ul>
+                <div data-testid="suite-issues">
+                  <FindingList of={check.issues} />
+                </div>
               </div>
             )}
             {check && usable && (
               <>
+                {check.notes && (
+                  <div>
+                    <p className="muted">{d.notes}</p>
+                    <FindingList of={check.notes} />
+                  </div>
+                )}
                 <fieldset>
                   <legend>{d.targets}</legend>
                   {check.targets.map((x, i) => (

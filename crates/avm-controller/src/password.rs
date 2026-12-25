@@ -17,6 +17,8 @@ use avm_guest::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::guest::GuestTarget;
+use crate::screen::INPUT_WAIT;
 use crate::{Caller, Controller, ControllerError, Result, ssh_failure_reason, vm_target};
 
 /// How long the guest may take to set the password.
@@ -107,18 +109,54 @@ impl Controller {
         }
         let (id, name, target, _) = self.guest_target(&req.vm, Some(crate::Actor::Client))?;
         *vm_id = Some(id.clone());
+        // `guest.login` types the password that it checked or set.
+        let _claim =
+            self.claim_input(&id, &name, crate::Actor::Client, INPUT_WAIT, &mut || true)?;
+        // From now on the VM is the user's, also when nobody can tell
+        // whether the guest took the password. An agent passes on one that
+        // the user asked for.
+        let agents = {
+            let store = self.store();
+            let agents = store.vm_made_by_agent(&id)?;
+            store.set_vm_made_by_agent(&id, false)?;
+            agents
+        };
+        match self.send_password(&name, &target, &req.password)? {
+            Ok(()) => Ok(PasswordSet {
+                vm_id: id,
+                vm_name: name,
+                user: target.user,
+            }),
+            Err(why) => {
+                if agents {
+                    self.store().set_vm_made_by_agent(&id, true)?;
+                }
+                Err(ControllerError::Failed(why))
+            }
+        }
+    }
+
+    /// Gives the guest account of `target` a password. `Ok(Err)`: the guest
+    /// refused it, so the old one is still the account's; `Err`: nobody
+    /// knows.
+    pub(crate) fn send_password(
+        &self,
+        name: &str,
+        target: &GuestTarget,
+        password: &str,
+    ) -> Result<std::result::Result<(), String>> {
         let (command, input) = if target.profile == GuestProfile::Windows {
-            let op = windows_set_password_op(&target.user, &req.password);
+            let op = windows_set_password_op(&target.user, password);
             (op.command, op.header)
         } else {
             (
                 linux_set_password_command(),
-                linux_password_input(&target.user, &req.password),
+                linux_password_input(&target.user, password),
             )
         };
         let mut process = self
             .channel
-            .spawn(&target, &command)
+            .spawn(target, &command)
             .map_err(ControllerError::Failed)?;
         let (stdout, mut stderr) = process.take_output();
         std::thread::spawn(move || std::io::copy(&mut { stdout }, &mut std::io::sink()));
@@ -160,27 +198,24 @@ impl Controller {
         let err = String::from_utf8_lossy(&err);
         let err = err.trim();
         match code {
-            Some(0) => Ok(PasswordSet {
-                vm_id: id,
-                vm_name: name,
-                user: target.user,
-            }),
-            Some(255) => Err(ControllerError::Failed(ssh_failure_reason(
-                err,
-                &target.user,
-            ))),
-            code => {
-                let code = code.map_or("killed".to_owned(), |c| format!("exit code {c}"));
+            Some(0) => Ok(Ok(())),
+            Some(code) if (1..255).contains(&code) => {
                 let why = if err.is_empty() {
                     String::new()
                 } else {
                     format!(": {err}")
                 };
-                Err(ControllerError::Failed(format!(
-                    "the guest of VM {name:?} could not set the password of {:?} ({code}){why}",
+                Ok(Err(format!(
+                    "the guest of VM {name:?} could not set the password of {:?} (exit code {code}){why}",
                     target.user
                 )))
             }
+            // `ssh` itself: 255, or no code of its own when the session
+            // broke.
+            _ => Err(ControllerError::Failed(ssh_failure_reason(
+                err,
+                &target.user,
+            ))),
         }
     }
 }

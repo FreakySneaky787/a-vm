@@ -5,8 +5,11 @@
 //! calls `avmd`. Results are shaped for agents (D7): the fields an agent
 //! acts on, not every field of the controller's view.
 
+mod desktop;
 mod guest;
 mod host;
+mod pictures;
+mod screen;
 mod snapshots;
 mod templates;
 mod tests_tools;
@@ -152,6 +155,9 @@ impl Notes<'_> {
 pub struct Output {
     pub summary: String,
     pub structured: Value,
+    /// A PNG in base64, which the agent gets as an image. It is not in
+    /// `structured`: there it would only be text.
+    pub image: Option<String>,
 }
 
 /// A failed tool call; reported as a result with `isError`, so the agent
@@ -252,14 +258,20 @@ static TOOLS: &[Tool] = &[
     vms::WAIT_READY,
     vms::SET_PASSWORD,
     vms::DELETE,
+    screen::SCREEN,
+    screen::INPUT,
+    pictures::CUT,
     snapshots::LIST,
     snapshots::CREATE,
     snapshots::RESTORE,
     snapshots::DELETE,
     snapshots::CLONE,
+    snapshots::EXPORT,
     guest::EXEC,
     guest::UPLOAD,
     guest::DOWNLOAD,
+    desktop::LOGIN,
+    desktop::OPEN,
     tests_tools::VALIDATE,
     tests_tools::PROJECT_DETECT,
     tests_tools::STARTER,
@@ -268,6 +280,7 @@ static TOOLS: &[Tool] = &[
     tests_tools::WAIT,
     tests_tools::SHOW,
     tests_tools::RUNS,
+    tests_tools::HISTORY,
     tests_tools::CANCEL,
     tests_tools::DELETE_RUN,
 ];
@@ -359,7 +372,7 @@ mod tests {
             let prefix = tool.name.split('_').next().unwrap();
             assert!(
                 [
-                    "host", "template", "vm", "guest", "test", "project", "audit"
+                    "host", "template", "vm", "guest", "test", "project", "audit", "picture"
                 ]
                 .contains(&prefix),
                 "{}",

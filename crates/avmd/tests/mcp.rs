@@ -16,7 +16,7 @@ use avm_domain::ClientKind;
 use avm_ipc::protocol::codes;
 use avm_ipc::{AgentInfo, Client, ClientError, ClientIdentity};
 use avm_mcp::{AvmdLink, Server, Session};
-use common::{TestAvmd, boot_iso};
+use common::{Beside, TestAvmd, boot_iso};
 use serde_json::{Value, json};
 
 fn call_doctor(server: &mut Server<AvmdLink>, id: u64) -> Value {
@@ -124,27 +124,6 @@ fn the_audit_log_is_filtered_and_paged_through_avmd() {
         matches!(unknown, ClientError::Rpc(ref e) if e.code == codes::INVALID_PARAMS),
         "{unknown:?}"
     );
-}
-
-/// Directories beside the test's runtime directory (which is A-VM's own and
-/// therefore out of an agent's reach), removed on drop.
-struct Beside(PathBuf);
-
-impl Beside {
-    fn new(avmd: &TestAvmd, suffix: &str) -> Beside {
-        let mut name = avmd.dir.root().as_os_str().to_owned();
-        name.push(suffix);
-        let dir = PathBuf::from(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Beside(dir)
-    }
-}
-
-impl Drop for Beside {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn not_allowed(r: Result<Value, ClientError>) -> String {
@@ -342,6 +321,43 @@ fn vm_and_template_tools_refuse_through_mcp() {
     assert!(e.contains("invalid arguments"), "{e}");
     let settings = tool(&mut server, "host_settings", json!({})).unwrap();
     assert!(settings["settings"].as_array().unwrap().len() >= 5);
+
+    // A VM that is off has no screen, and takes no input.
+    let vm = json!({"name": "off", "display": "vga"});
+    avmd.client(ClientKind::Cli).call("vm.create", vm).unwrap();
+    let e = tool(&mut server, "vm_screen", json!({"vm": "off"})).unwrap_err();
+    assert!(e.contains("\"off\" is stopped"), "{e}");
+    let typing = |actions: Value| json!({"vm": "off", "actions": actions});
+    let e = tool(
+        &mut server,
+        "vm_input",
+        typing(json!([{"type": "hunter2"}, {"keys": ["Enter"]}])),
+    )
+    .unwrap_err();
+    assert!(e.contains("actions[1]") && e.contains("\"ret\""), "{e}");
+    let e = tool(
+        &mut server,
+        "vm_input",
+        typing(json!([{"type": "hunter2"}])),
+    )
+    .unwrap_err();
+    assert!(e.contains("\"off\" is stopped"), "{e}");
+    // Nor a desktop.
+    for (name, args) in [
+        ("guest_login", json!({"vm": "off", "password": "hunter2"})),
+        (
+            "guest_open",
+            json!({"vm": "off", "program": "a.exe", "args": ["hunter2"]}),
+        ),
+    ] {
+        let e = tool(&mut server, name, args).unwrap_err();
+        assert!(e.contains("\"off\"") && !e.contains("hunter2"), "{e}");
+    }
+    let audit = tool(&mut server, "audit_list", json!({"limit": 10})).unwrap();
+    for action in ["vm.input", "guest.login", "guest.open"] {
+        assert!(audit.to_string().contains(action), "{action} in {audit:#}");
+    }
+    assert!(!audit.to_string().contains("hunter2"), "{audit:#}");
 }
 
 fn wait_template(server: &mut Server<AvmdLink>, name: &str, wait: Duration) -> Value {
@@ -394,9 +410,10 @@ fn a_debian_vm_is_managed_through_mcp() {
     let v = tool(
         &mut server,
         "vm_create",
-        json!({"name": "mv", "template": "deb"}),
+        json!({"name": "mv", "template": "deb", "display": "vga"}),
     )
     .unwrap();
+    assert_eq!(v["display"], "vga");
     assert_eq!(
         (v["state"].as_str(), v["template"].as_str()),
         (Some("stopped"), Some("deb"))
@@ -421,6 +438,52 @@ fn a_debian_vm_is_managed_through_mcp() {
     )
     .unwrap();
     assert_eq!(logs["logs"][0]["exists"], true, "{logs:#}");
+    // The agent sees the login prompt, and what it typed there.
+    let image = |r: &Value| r["content"][2]["data"].as_str().unwrap().to_owned();
+    let call = |name: &str, args: Value| json!({"name": name, "arguments": args});
+    let seen = mcp(
+        &mut server,
+        5,
+        "tools/call",
+        call("vm_screen", json!({"vm": "mv"})),
+    );
+    assert_eq!(seen["structuredContent"]["screen"]["still"], true, "{seen}");
+    assert_eq!(seen["content"][2]["mimeType"], "image/png");
+    // The cursor may blink: these are the pictures without any input.
+    let mut without = vec![image(&seen)];
+    for _ in 0..8 {
+        let args = json!({"vm": "mv", "wait_still_secs": 0});
+        let look = mcp(&mut server, 7, "tools/call", call("vm_screen", args));
+        without.push(image(&look));
+        std::thread::sleep(Duration::from_millis(170));
+    }
+    let actions = json!([{"type": "nobody-types-this"}]);
+    let typed = mcp(
+        &mut server,
+        6,
+        "tools/call",
+        call("vm_input", json!({"vm": "mv", "actions": actions})),
+    );
+    assert_eq!(typed["structuredContent"]["actions"], 1);
+    assert!(!without.contains(&image(&typed)), "nothing was typed");
+    // It cuts a line of text out of the picture that it got, and clicks on
+    // it afterwards, as a suite would.
+    let screen = &typed["structuredContent"]["screen"];
+    let lines = screen["height"].as_u64().unwrap() / 16;
+    let line = (0..lines).find_map(|line| {
+        let args = json!({"vm": "mv", "picture": screen["picture_id"],
+            "area": [0, line * 16, screen["width"], 16],
+            "file": "pictures/line.png", "replace": true});
+        let cut = tool(&mut server, "picture_cut", args).ok()?;
+        (cut["places"] == 1).then_some(line)
+    });
+    let line = line.expect("a line of text that is there once");
+    eprintln!("mcp: cut line {line} of {lines}");
+    assert!(project.0.join("pictures").join("line.png").is_file());
+    let click = json!([{"click": {"picture": "pictures/line.png"}}]);
+    let args = json!({"vm": "mv", "actions": click});
+    let clicked = tool(&mut server, "vm_input", args).unwrap();
+    assert_eq!(clicked["actions"], 1);
     // Running VMs and the template in use cannot be deleted.
     let e = tool(&mut server, "vm_delete", json!({"vm": "mv"})).unwrap_err();
     assert!(!e.is_empty());
@@ -448,6 +511,7 @@ fn a_debian_vm_is_managed_through_mcp() {
 
     // Every change was the agent's, recorded with its name.
     let audit = tool(&mut server, "audit_list", json!({"limit": 50})).unwrap();
+    assert!(!audit.to_string().contains("nobody-types-this"));
     let by_agent: Vec<&str> = audit["events"]
         .as_array()
         .unwrap()
@@ -460,6 +524,8 @@ fn a_debian_vm_is_managed_through_mcp() {
         "template.create",
         "vm.create",
         "vm.start",
+        "vm.screen",
+        "vm.input",
         "vm.shutdown",
         "vm.delete",
         "template.delete",
@@ -720,6 +786,17 @@ fn suites_and_guest_commands_run_through_mcp() {
     );
     let runs = tool(&mut server, "test_runs", json!({})).unwrap();
     assert_eq!(runs["runs"][0]["id"], id.as_str());
+    // What came back, and what a step wrote although it passed.
+    let files = &run["targets"][0]["artifacts"];
+    assert_eq!(*files, json!(["artifacts/0-debian/0-out"]), "{run:#}");
+    let build = "build and run (Linux)";
+    let shown = tool(&mut server, "test_show", json!({"run": id, "step": build})).unwrap();
+    let steps = shown["targets"][0]["steps"].as_array().unwrap().iter();
+    let logs = |s: &Value| s["logs"]["stdout"].as_str().map(str::to_owned);
+    let written: Vec<_> = steps.map(|s| (s["name"].clone(), logs(s))).collect();
+    assert_eq!(written[0].1, None, "{shown:#}");
+    assert_eq!(written[1].0, build);
+    assert!(written[1].1.as_ref().unwrap().contains("wordcount: ok"));
 
     // A cancelled test_wait cancels its run.
     let mut agent = Agent::new();

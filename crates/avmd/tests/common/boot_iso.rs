@@ -50,6 +50,26 @@ pub fn installer_iso() -> Vec<u8> {
     iso
 }
 
+/// [`boot_iso`] as a typewriter: after its message it shows every key on the
+/// screen, with a blinking cursor, and sends its character to COM1.
+#[allow(dead_code)]
+pub fn typing_iso() -> Vec<u8> {
+    let mut iso = boot_iso();
+    let boot = 20 * 2048;
+    let mut code = PRINT_AND_HALT[..PRINT_AND_HALT.len() - 4].to_vec();
+    // xor bx, bx; again: xor ax, ax; int 0x16 (wait for a key); mov dx,
+    // 0x3F8; out dx, al; mov ah, 0x0E; int 0x10 (show it); jmp again
+    code.extend([
+        0x31, 0xDB, 0x31, 0xC0, 0xCD, 0x16, 0xBA, 0xF8, 0x03, 0xEE, 0xB4, 0x0E, 0xCD, 0x10, 0xEB,
+        0xF2,
+    ]);
+    // The message moves behind the longer code; `next` is at 12.
+    code[15] = u8::try_from(code.len() - 12).unwrap();
+    code.extend(format!("{BOOT_ISO_MESSAGE}\r\n\0").as_bytes());
+    iso[boot..boot + code.len()].copy_from_slice(&code);
+    iso
+}
+
 /// 16-bit real-mode code, position independent; the text follows it:
 ///   cld; push cs; pop ds
 ///   mov dx, 0x3FB; mov al, 3; out dx, al    ; COM1: 8N1, DLAB off

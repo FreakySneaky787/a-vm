@@ -1,6 +1,6 @@
 # Installing A-VM (alpha)
 
-A-VM 0.1.0-alpha.2 is an **alpha**, an early version to try out. Expect rough edges, and keep important VMs backed up. The archives are not code-signed.
+A-VM 0.1.0-alpha.3 is an **alpha**, an early version to try out. Expect rough edges, and keep important VMs backed up. The archives are not code-signed.
 
 ## What has been tested
 
@@ -17,8 +17,8 @@ Only x86-64 hosts and guests. Other Linux distributions will probably work but h
 
 Each archive has a `.sha256` file, and the release lists all of them in `SHA256SUMS`.
 
-- Linux: `sha256sum -c a-vm-0.1.0-alpha.2-linux-x86_64.tar.gz.sha256`
-- Windows (PowerShell): `(Get-FileHash a-vm-0.1.0-alpha.2-windows-x86_64.zip -Algorithm SHA256).Hash` must match the first word of the `.sha256` file (case aside).
+- Linux: `sha256sum -c a-vm-0.1.0-alpha.3-linux-x86_64.tar.gz.sha256`
+- Windows (PowerShell): `(Get-FileHash a-vm-0.1.0-alpha.3-windows-x86_64.zip -Algorithm SHA256).Hash` must match the first word of the `.sha256` file (case aside).
 
 ## Linux
 
@@ -26,8 +26,8 @@ Each archive has a `.sha256` file, and the release lists all of them in `SHA256S
    `sudo dnf install qemu-system-x86 qemu-img swtpm edk2-ovmf webkit2gtk4.1 openssh-clients curl`
    On Debian and Ubuntu the packages are `qemu-system-x86 qemu-utils swtpm ovmf libwebkit2gtk-4.1-0 openssh-client curl`. A-VM uses `curl` only to look for new versions, if you allow it.
 2. Make sure you may use KVM: `ls -l /dev/kvm` should show a group you are in (often `kvm`). Without KVM, A-VM falls back to TCG, which is much slower.
-3. Unpack the archive anywhere you like, for example `tar -xzf a-vm-0.1.0-alpha.2-linux-x86_64.tar.gz -C ~/.local/opt`.
-4. Start `a-vm-0.1.0-alpha.2/avm-desktop`. The **Dashboard** runs A-VM's host checks (`doctor`) and says what is missing.
+3. Unpack the archive anywhere you like, for example `tar -xzf a-vm-0.1.0-alpha.3-linux-x86_64.tar.gz -C ~/.local/opt`.
+4. Start `a-vm-0.1.0-alpha.3/avm-desktop`. The **Dashboard** runs A-VM's host checks (`doctor`) and says what is missing.
 
 Keep the files of the archive together: the application starts the `avmd` next to it, and `avmd` serves the console from `novnc/`.
 
@@ -36,7 +36,7 @@ Keep the files of the archive together: the application starts the `avmd` next t
 1. Turn on virtualization in the firmware (Task Manager → Performance → CPU shows "Virtualization: Enabled").
 2. Turn on the Windows feature **Windows Hypervisor Platform** (`optionalfeatures.exe`), then restart. QEMU needs it for WHPX.
 3. Unpack the zip anywhere, for example into `%LOCALAPPDATA%\Programs`.
-4. Start `a-vm-0.1.0-alpha.2\avm-desktop.exe`. Because the program is not signed, SmartScreen warns: choose **More info → Run anyway**. While Windows' **Smart App Control** is on (Windows Security → App & browser control), Windows blocks unsigned programs without that choice, and this alpha cannot run.
+4. Start `a-vm-0.1.0-alpha.3\avm-desktop.exe`. Because the program is not signed, SmartScreen warns: choose **More info → Run anyway**. While Windows' **Smart App Control** is on (Windows Security → App & browser control), Windows blocks unsigned programs without that choice, and this alpha cannot run.
 5. Install QEMU from the application: **Settings → QEMU runtime → Install…**. It downloads the QEMU for Windows build that A-VM pins (`poc/qemu-runtime.json` in the source), checks its SHA-512 and installs it into your profile, without administrator rights. QEMU is a separate project under the GPL-2.0, not part of A-VM.
 
 The OpenSSH client that Windows 11 ships is enough; A-VM uses it to reach guests.

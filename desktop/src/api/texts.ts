@@ -5,5 +5,8 @@ export const fileTexts = {
   iso: "ISO images",
   image: "Disk images",
   suite: "Test suites",
+  script: "Scripts",
+  picture: "Pictures",
+  all: "All files",
   report: "Text files",
 };

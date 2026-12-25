@@ -24,15 +24,25 @@ use std::time::{Duration, Instant};
 
 use avm_domain::{LifecycleOp, VmState};
 
-use crate::machine::{Backend, LaunchRequest, Machine, MachineEvent};
+use crate::machine::{Backend, InputEvent, LaunchRequest, Machine, MachineEvent};
 
 /// How long the loop waits for an event before it checks everything else.
 const POLL: Duration = Duration::from_millis(100);
+/// How long the loop waits for the next [`Command::Input`] after one. A long
+/// text comes as many of them, and a wait for events after each would take
+/// longer than the typing.
+const NEXT_INPUT: Duration = Duration::from_millis(20);
+/// For this long at most the inputs go on before the loop looks at
+/// everything else.
+const INPUTS_IN_A_ROW: Duration = Duration::from_secs(1);
 /// After the control connection broke, the process must end within this.
 const EXIT_AFTER_CONTROL_LOST: Duration = Duration::from_secs(10);
 /// Most guest reboots within one minute that are handled by launching
 /// again; more is a boot loop, and the VM is reported crashed.
 const MAX_QUICK_RELAUNCHES: usize = 5;
+/// The longest a [`Command::Input`] may take by its pauses: the supervisor
+/// does nothing else meanwhile.
+pub const MAX_INPUT_TIME: Duration = Duration::from_millis(500);
 
 /// The answer to a [`Command`]: the state the VM is in afterwards.
 pub type Reply = Sender<Result<VmState, String>>;
@@ -51,10 +61,19 @@ pub enum Command {
         reply: Reply,
     },
     ForceStop(Reply),
+    /// Ends the machine as a power failure does.
+    CutPower(Reply),
     /// Presses and releases one key (a QEMU `QKeyCode` name). Changes no
     /// state; answers with the current one.
     SendKey {
         qcode: String,
+        reply: Reply,
+    },
+    /// Uses the mouse and the keyboard. The supervisor makes the pauses, at
+    /// most [`MAX_INPUT_TIME`] in all. Whatever is still pressed at the end,
+    /// or when it fails, is let go. Changes no state.
+    Input {
+        events: Vec<InputEvent>,
         reply: Reply,
     },
     /// Writes the screen to `path` as PNG. Changes no state.
@@ -81,8 +100,9 @@ impl Command {
             Command::Pause(_) => Some(LifecycleOp::Pause),
             Command::Resume(_) => Some(LifecycleOp::Resume),
             Command::Shutdown { .. } => Some(LifecycleOp::Shutdown),
-            Command::ForceStop(_) => Some(LifecycleOp::ForceStop),
+            Command::ForceStop(_) | Command::CutPower(_) => Some(LifecycleOp::ForceStop),
             Command::SendKey { .. }
+            | Command::Input { .. }
             | Command::Screendump { .. }
             | Command::BootMenuDone(_)
             | Command::SerialLine(_)
@@ -93,11 +113,15 @@ impl Command {
     /// Tells the sender the command cannot be carried out.
     fn refuse(self, why: String) {
         match self {
-            Command::Pause(r) | Command::Resume(r) | Command::ForceStop(r) => {
+            Command::Pause(r)
+            | Command::Resume(r)
+            | Command::ForceStop(r)
+            | Command::CutPower(r) => {
                 let _ = r.send(Err(why));
             }
             Command::Shutdown { reply, .. }
             | Command::SendKey { reply, .. }
+            | Command::Input { reply, .. }
             | Command::Screendump { reply, .. } => {
                 let _ = reply.send(Err(why));
             }
@@ -453,17 +477,30 @@ impl Run {
 
     fn supervise(&mut self, commands: &Receiver<Command>) -> End {
         loop {
+            let started = Instant::now();
+            let mut after_input = false;
             loop {
-                match commands.try_recv() {
+                let next = if after_input && started.elapsed() < INPUTS_IN_A_ROW {
+                    commands.recv_timeout(NEXT_INPUT)
+                } else if after_input {
+                    break;
+                } else {
+                    commands.try_recv().map_err(|e| match e {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
+                };
+                match next {
                     Ok(cmd) => {
+                        after_input = matches!(cmd, Command::Input { .. });
                         if let Some(end) = self.command(cmd) {
                             return end;
                         }
                     }
-                    Err(TryRecvError::Empty) => break,
+                    Err(RecvTimeoutError::Timeout) => break,
                     // The owner is gone (controller shut down): never leave
                     // a machine without a supervisor.
-                    Err(TryRecvError::Disconnected) => {
+                    Err(RecvTimeoutError::Disconnected) => {
                         let _ = self.machine.kill();
                         return End::stopped("the controller stopped");
                     }
@@ -475,6 +512,11 @@ impl Run {
                 self.event(event);
             }
             if let Some(exit) = self.machine.exited() {
+                // What it said last tells why it ended, and may still be
+                // behind other events.
+                while let Some(event) = self.machine.next_event(Duration::ZERO) {
+                    self.event(event);
+                }
                 match self.exited(&exit) {
                     Some(end) => return end,
                     None => continue,
@@ -496,6 +538,10 @@ impl Run {
         match cmd {
             Command::SendKey { qcode, reply } => {
                 let _ = reply.send(self.machine.send_key(&qcode).map(|()| self.state));
+                None
+            }
+            Command::Input { events, reply } => {
+                let _ = reply.send(self.input(&events).map(|()| self.state));
                 None
             }
             Command::Screendump { path, reply } => {
@@ -550,16 +596,86 @@ impl Run {
                 let _ = reply.send(result);
                 None
             }
-            Command::ForceStop(reply) => match self.machine.kill() {
-                Ok(_) => Some(End {
-                    reply: Some(reply),
-                    ..End::stopped("force-stopped")
-                }),
-                Err(e) => {
-                    let _ = reply.send(Err(format!("cannot stop the VM: {e}")));
-                    None
+            Command::ForceStop(reply) => {
+                let killed = self.machine.kill();
+                Self::ended(reply, killed, "force-stopped")
+            }
+            Command::CutPower(reply) => {
+                let killed = self.machine.cut_power();
+                Self::ended(reply, killed, "its power was cut")
+            }
+        }
+    }
+
+    fn input(&mut self, events: &[InputEvent]) -> Result<(), String> {
+        let pauses: Duration = events
+            .iter()
+            .map(|e| match e {
+                InputEvent::Pause(time) => *time,
+                _ => Duration::ZERO,
+            })
+            .sum();
+        if pauses > MAX_INPUT_TIME {
+            return Err("the input takes too long for one command".into());
+        }
+        let mut pressed = Vec::new();
+        let result = self.play(events, &mut pressed);
+        for event in pressed.into_iter().rev() {
+            // A machine that is gone holds nothing down.
+            let _ = self.machine.input(&[event]);
+        }
+        result
+    }
+
+    /// Hands over the events up to each pause and waits. `pressed` gets what
+    /// lets go again everything that is down when this returns.
+    fn play(&mut self, events: &[InputEvent], pressed: &mut Vec<InputEvent>) -> Result<(), String> {
+        for part in events.split_inclusive(|e| matches!(e, InputEvent::Pause(_))) {
+            let (part, pause) = match part {
+                [part @ .., InputEvent::Pause(time)] => (part, *time),
+                part => (part, Duration::ZERO),
+            };
+            if !part.is_empty() {
+                self.machine.input(part)?;
+            }
+            for event in part {
+                let (up, down) = match event {
+                    InputEvent::Key { qcode, down } => (
+                        InputEvent::Key {
+                            qcode: qcode.clone(),
+                            down: false,
+                        },
+                        *down,
+                    ),
+                    InputEvent::Button { button, down } => (
+                        InputEvent::Button {
+                            button,
+                            down: false,
+                        },
+                        *down,
+                    ),
+                    InputEvent::Pointer { .. } | InputEvent::Pause(_) => continue,
+                };
+                pressed.retain(|p| *p != up);
+                if down {
+                    pressed.push(up);
                 }
-            },
+            }
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    }
+
+    fn ended(reply: Reply, killed: Result<String, String>, why: &str) -> Option<End> {
+        match killed {
+            Ok(_) => Some(End {
+                reply: Some(reply),
+                ..End::stopped(why)
+            }),
+            Err(e) => {
+                let _ = reply.send(Err(format!("cannot stop the VM: {e}")));
+                None
+            }
         }
     }
 

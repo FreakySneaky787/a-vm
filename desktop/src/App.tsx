@@ -74,7 +74,7 @@ function Window() {
         ),
         templates: <TemplatesView link={link} onOpenSuite={openSuite} />,
         runs: <RunsView link={link} selected={selectedRun} onSelect={setSelectedRun} />,
-        suites: <SuitesView onOpenRun={openRun} shown={view === "suites"} toOpen={suiteToOpen} />,
+        suites: <SuitesView onOpenRun={openRun} shown={view === "suites"} toOpen={suiteToOpen} olderAvmd={link.state === "connected" && link.older_avmd !== undefined} />,
         agents: <AgentsView link={link} />,
         audit: <AuditView link={link} />,
         settings: <SettingsView link={link} />,

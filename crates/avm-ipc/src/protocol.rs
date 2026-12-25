@@ -14,16 +14,19 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// A-VM IPC protocol version. A server rejects clients with another major
 /// version; minor versions only add optional fields and methods.
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 41;
+pub const PROTOCOL_MINOR: u32 = 51;
 
 /// Largest message, without the trailing newline. Bulk data (console
-/// frames, files) never goes through JSON-RPC messages.
+/// frames, files) never goes through JSON-RPC messages; the exceptions are
+/// in the answers of `avmd`, see [`MAX_SERVER_MESSAGE_BYTES`].
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// Largest message `avmd` sends (responses and notifications). Larger than
 /// [`MAX_MESSAGE_BYTES`] because the result of `guest.exec` keeps up to
-/// 16 MiB of each output stream, in base64 (ADR-0021). Requests to `avmd`
-/// stay within [`MAX_MESSAGE_BYTES`].
+/// 16 MiB of each output stream, in base64 (ADR-0021), and `vm.screen`,
+/// `vm.input`, `guest.login`, `guest.open`, `picture.cut` and `test.picture`
+/// answer with a picture, a PNG in base64 (ADR-0043, ADR-0044). Requests to
+/// `avmd` stay within [`MAX_MESSAGE_BYTES`].
 pub const MAX_SERVER_MESSAGE_BYTES: usize = 48 << 20;
 
 /// Method name of the mandatory first request.

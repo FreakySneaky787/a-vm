@@ -17,6 +17,7 @@ import { reportTexts } from "../report/texts";
 import { ConfirmDialog } from "../vms/ConfirmDialog";
 import { vmTexts } from "../vms/texts";
 import { CreateTemplateDialog } from "./CreateTemplateDialog";
+import { canBeParent, LayerDialog } from "./LayerDialog";
 import { templateTexts as t } from "./texts";
 import "../vms/vms.css";
 
@@ -34,6 +35,8 @@ export function TemplatesView({
   const [list, setList] = useState<Load<TemplateView[]>>({ phase: "loading" });
   const [selected, setSelected] = useState<string | null>(null);
   const [creating, setCreating] = useState<"linux" | "windows11" | null>(null);
+  /** The dialog for a template from a template, with the one chosen first. */
+  const [layering, setLayering] = useState<{ parent?: string } | null>(null);
   const [deleting, setDeleting] = useState<TemplateView | null>(null);
   const toast = useToast();
   const openReport = useReport();
@@ -60,6 +63,12 @@ export function TemplatesView({
 
   const shown = list.phase === "loaded" ? list.data.find((x) => x.id === selected) : undefined;
 
+  const parents = list.phase === "loaded" ? list.data.filter(canBeParent) : [];
+  const follow = (made: TemplateView) => {
+    setSelected(made.id);
+    load();
+  };
+
   const remove = (tpl: TemplateView) =>
     templates.remove(tpl.id).then(
       () => {
@@ -83,6 +92,9 @@ export function TemplatesView({
       <div className="toolbar">
         <button onClick={() => setCreating("linux")}>{t.newLinux}</button>
         <button onClick={() => setCreating("windows11")}>{t.newWindows}</button>
+        <button disabled={parents.length === 0} onClick={() => setLayering({})}>
+          {t.newLayer}
+        </button>
       </div>
       {list.phase === "loading" && <p className="muted">{t.loading}</p>}
       {list.phase === "error" && <p className="section-error mono">{list.message}</p>}
@@ -202,6 +214,24 @@ export function TemplatesView({
                 <dd className="mono">{formatTime(shown.ready_ms)}</dd>
               </>
             )}
+            {shown.parent && (
+              <>
+                <dt>{t.fields.parent}</dt>
+                <dd>{shown.parent}</dd>
+              </>
+            )}
+            {shown.setup_sha256 && (
+              <>
+                <dt>{t.fields.setup}</dt>
+                <dd className="mono">{shown.setup_sha256}</dd>
+              </>
+            )}
+            {shown.children && shown.children.length > 0 && (
+              <>
+                <dt>{t.fields.children}</dt>
+                <dd>{shown.children.join(", ")}</dd>
+              </>
+            )}
             <dt>{t.fields.vms}</dt>
             <dd>{shown.vms.length}</dd>
           </dl>
@@ -209,6 +239,7 @@ export function TemplatesView({
             {shown.kind === "live_iso" && shown.state === "ready" && (
               <button onClick={() => void testIso(shown)}>{t.testIso}</button>
             )}
+            {canBeParent(shown) && <button onClick={() => setLayering({ parent: shown.id })}>{t.layerFromThis}</button>}
             <button onClick={() => openReport({ kind: "template", id: shown.id })}>{reportTexts.open}</button>
             <button className="danger" disabled={shown.state === "building"} onClick={() => setDeleting(shown)}>
               {t.delete}
@@ -220,11 +251,11 @@ export function TemplatesView({
         <CreateTemplateDialog
           os={creating}
           onClose={() => setCreating(null)}
-          onStarted={(made) => {
-            setSelected(made.id);
-            load();
-          }}
+          onStarted={follow}
         />
+      )}
+      {layering && parents.length > 0 && (
+        <LayerDialog parents={parents} parent={layering.parent} onClose={() => setLayering(null)} onStarted={follow} />
       )}
       <ConfirmDialog
         open={deleting !== null}

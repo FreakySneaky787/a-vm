@@ -476,6 +476,19 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_from_the_template_does_not_log_in_by_itself() {
+        // The answer file needs one automatic login for this script; Windows
+        // would do another one at the first start of every VM.
+        assert!(unattend().autounattend_xml().contains("<AutoLogon>"));
+        let script = unattend().setup_script();
+        let off = script
+            .find("-Name AutoAdminLogon -Value '0'")
+            .expect("the automatic login is turned off");
+        assert!(script.contains("-Name AutoLogonCount"));
+        assert!(off < script.find("Send-Com1 'avm-ready-123'").unwrap());
+    }
+
+    #[test]
     fn labconfig_bypass_only_when_requested() {
         let xml = unattend().autounattend_xml();
         assert!(!xml.contains("LabConfig"));

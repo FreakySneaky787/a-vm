@@ -65,6 +65,7 @@ impl Controller {
             let vm = store
                 .vm(&vm.id)?
                 .ok_or_else(|| ControllerError::Internal("imported VM vanished".into()))?;
+            Self::note_maker(store, client, &vm.id);
             let target = vm_target(&vm.id);
             Ok((Self::detail(store, vm)?, target, Some(c.detail)))
         })

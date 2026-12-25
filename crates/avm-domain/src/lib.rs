@@ -7,11 +7,14 @@
 //! backend crates such as `avm-qemu`.
 
 pub mod accel;
+pub mod encoding;
 pub mod host;
 pub mod host_resources;
 pub mod lifecycle;
+pub mod png;
 pub mod report;
 pub mod run;
+pub mod testnet;
 pub mod units;
 pub mod vm;
 

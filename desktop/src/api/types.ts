@@ -185,6 +185,23 @@ export interface VmDetail {
   /** The snapshot an interrupted return was going to: the VM can only go
    * back again or be deleted. */
   restoring?: string | null;
+  /** The agent that last looked at the screen or used it, since the VM's
+   * start; nothing from an avmd before protocol 1.47. */
+  screen_used?: { by: string; at_ms: number } | null;
+}
+
+/** CLI_JSON.md `VmExported`. */
+export interface VmExported {
+  vm: string;
+  path: string;
+  format: string;
+  file_bytes: number;
+  size_bytes: number;
+  guest_os: string;
+  firmware: string;
+  disk_bus: string;
+  vcpus: number;
+  memory_mib: number;
 }
 
 /** CLI_JSON.md `Snapshot`. */
@@ -279,6 +296,13 @@ export interface TemplateView {
   iso_sha256?: string | null;
   /** ISO templates with a serial console login: its user, never the password (protocol 1.36). */
   login_user?: string | null;
+  /** The template it was made from (protocol 1.42, ADR-0038). */
+  parent?: string | null;
+  parent_id?: string | null;
+  /** SHA-256 of the script that made it from its parent. */
+  setup_sha256?: string | null;
+  /** Names of the templates made from it. */
+  children?: string[];
 }
 
 /** `template.delete` (CLI_JSON.md `TemplateDeleted`). */
@@ -305,4 +329,30 @@ export interface CreateTemplate {
   login_user?: string;
   /** Linux ISO: the password of `login_user`; kept only in the store, never shown. */
   login_password?: string;
+}
+
+export type ScriptShell = "sh" | "bash" | "powershell";
+
+/** `template.create` with `from`: a template made from another one by a
+ * script (protocol 1.42, ADR-0038). What is missing is avmd's choice. */
+export interface LayerTemplate {
+  name: string;
+  /** Name or id of the ready template to start from. */
+  from: string;
+  /** Absolute path of the setup script. */
+  setup: string;
+  shell?: ScriptShell;
+  vcpus?: number;
+  memory_mib?: number;
+  disk_size_bytes?: number;
+  build_timeout_secs?: number;
+  offline?: boolean;
+}
+
+/** `template.create` with `from_vm`: a template made from a VM that is off
+ * and came from a template (protocol 1.43, ADR-0038). */
+export interface TemplateFromVm {
+  name: string;
+  /** Name or id of the VM. */
+  from_vm: string;
 }

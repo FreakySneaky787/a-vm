@@ -519,6 +519,62 @@ fn the_suite_editor_checks_and_rewrites_a_suite() {
             .as_str()
             .is_some_and(|t| t.contains("name: renamed"))
     });
+
+    // A step that takes the VM its power: avmd reads and writes it, too.
+    choose_step_kind(&session, "Cut the power");
+    wait_until(Duration::from_secs(10), "the power step", || {
+        session
+            .execute("return document.querySelector('.cm-content').textContent")
+            .as_str()
+            .is_some_and(|t| t.contains("power: cut") && t.contains("schema: 4"))
+    });
+    assert!(
+        !findings(&session).contains("power"),
+        "{}",
+        findings(&session)
+    );
+
+    // Mouse and keyboard: avmd says what a new action lacks, until it has it.
+    choose_step_kind(&session, "Use mouse and keyboard");
+    wait_until(Duration::from_secs(10), "the finding of the action", || {
+        findings(&session).contains("steps[0].input[0]")
+    });
+    let position = labelled_input(&session, "[role=group] label", "Position (x, y)");
+    session.send_keys(&position, "512, 300");
+    wait_until(Duration::from_secs(10), "the click in the YAML", || {
+        !findings(&session).contains("input")
+            && session
+                .execute("return document.querySelector('.cm-content').textContent")
+                .as_str()
+                .is_some_and(|t| t.contains("click:") && t.contains("512") && t.contains("300"))
+    });
+    if let Some(dir) = std::env::var_os("AVM_TEST_SHOTS") {
+        session.click(&button(&session, "Add an action"));
+        session.execute(
+            "document.querySelector('[aria-label=\"Action 1\"]').closest('.suite-step').scrollIntoView()",
+        );
+        std::fs::write(Path::new(&dir).join("actions.png"), session.screenshot()).unwrap();
+    }
+
+    // Enter begins the next argument, and a blank may end a word for now.
+    choose_step_kind(&session, "Open a program");
+    let words = labelled_input(
+        &session,
+        "[data-testid=suite-form] label",
+        "One argument per line",
+    );
+    session.click(&words);
+    session.send_keys(&words, "notepad.exe\u{E007}my notes.txt");
+    wait_until(
+        Duration::from_secs(10),
+        "the program with its argument",
+        || {
+            session
+                .execute("return document.querySelector('.cm-content').textContent")
+                .as_str()
+                .is_some_and(|t| t.contains("- notepad.exe") && t.contains("- my notes.txt"))
+        },
+    );
     drop(session);
     stop(driver);
 }
@@ -1053,7 +1109,8 @@ fn a_vm_is_saved_taken_back_and_cloned_in_the_window() {
     };
     let scratch = Scratch::new("dsn");
     let run_dir = scratch.run_dir();
-    let data_dir = scratch.data_dir();
+    // A name without a place to break: the disk's path is wider than the pane.
+    let data_dir = scratch.data_dir().join("a".repeat(80));
     let env: [(&str, &OsStr); 3] = [
         ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
         ("AVM_DATA_DIR", data_dir.as_os_str()),
@@ -1085,6 +1142,15 @@ fn a_vm_is_saved_taken_back_and_cloned_in_the_window() {
 
     open_view(&session, "Virtual machines");
     click_vm_row(&session, "e2es", "stopped");
+    // A horizontal scrollbar covers the lowest button under WebKitGTK.
+    button(&session, "Take snapshot…");
+    let pane = session.execute(
+        "const p = document.querySelector('.vms-details'); return [p.scrollWidth, p.clientWidth];",
+    );
+    assert!(
+        pane[0].as_u64().unwrap() <= pane[1].as_u64().unwrap(),
+        "the details pane scrolls sideways: {pane}"
+    );
     session.click(&button(&session, "Take snapshot…"));
     let name = labelled_input(&session, ".dialog label", "Name");
     session.type_into(&name, "before");
@@ -1306,11 +1372,20 @@ fn console_embedded_and_in_its_own_window() {
 
 /// Waits until the viewer page in the current browsing context says
 /// noVNC is connected.
+#[track_caller]
 fn wait_for_console(session: &Session) {
-    let status = session.wait_for("#status", Duration::from_secs(20));
-    wait_until(Duration::from_secs(30), "noVNC to connect", || {
-        session.text(&status) == "Connected"
-    });
+    let deadline = Instant::now() + Duration::from_secs(50);
+    loop {
+        let says = session.find("#status").map(|s| session.text(&s));
+        if says.as_deref() == Some("Connected") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "noVNC did not connect; the viewer says {says:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert!(
         session.find("#screen canvas").is_some(),
         "no canvas; page:\n{}",
@@ -1370,6 +1445,20 @@ fn a_run_is_watched_live_and_deleted() {
         assert_ne!(t["state"], "failed", "{t:#}");
         t["state"] == "ready"
     });
+    // An earlier run of the same suite, for the history.
+    let earlier = client
+        .call(
+            "test.run",
+            json!({"yaml": "schema: 1\nname: e2e-live\ntargets: [{template: deb}]\n\
+                            steps:\n  - script: 'exit 3'\n"}),
+        )
+        .expect("test.run");
+    wait_until(Duration::from_secs(5 * 60), "the earlier run", || {
+        client
+            .call("test.show", json!({"run": earlier["id"]}))
+            .unwrap()["state"]
+            == "failed"
+    });
     // Output first, then a pause: the window must show it while the step
     // still runs.
     let yaml = "schema: 1\nname: e2e-live\ntargets: [{template: deb}]\n\
@@ -1421,6 +1510,19 @@ fn a_run_is_watched_live_and_deleted() {
         client.call("test.show", json!({"run": id})).unwrap()["state"],
         "passed"
     );
+
+    // The report for the browser is there (opening it would start one), and
+    // so is the history with both runs.
+    button(&session, "Open report");
+    wait_until(Duration::from_secs(10), "the history", || {
+        session.find(".run-history").is_some_and(|h| {
+            let text = session.text(&h);
+            text.contains("this run") && text.contains("failed") && text.contains("passed")
+        })
+    });
+    client
+        .call("test.delete_run", json!({"run": earlier["id"]}))
+        .expect("test.delete_run");
 
     session.click(&button(&session, "Delete"));
     let confirm = session
@@ -1508,11 +1610,7 @@ fn an_iso_template_is_made_and_tested_in_the_window() {
         &labelled_input(&session, "[data-testid=suite-form] label", "Template"),
         "bootiso",
     );
-    session.click(&labelled_input(
-        &session,
-        "[data-testid=suite-form] label",
-        "Wait for serial text",
-    ));
+    choose_step_kind(&session, "Wait for serial text");
     session.type_into(
         &labelled_input(&session, "[data-testid=suite-form] label", "Serial text"),
         boot_iso::BOOT_ISO_MESSAGE,
@@ -1568,6 +1666,164 @@ fn an_iso_template_is_made_and_tested_in_the_window() {
             "{newest:#}"
         );
         runs.as_array().unwrap().len() == 2 && newest["state"] == "passed"
+    });
+
+    let runs = client.call("test.runs", json!({})).unwrap();
+    for r in runs.as_array().unwrap() {
+        client
+            .call("test.delete_run", json!({"run": r["id"]}))
+            .expect("test.delete_run");
+    }
+    client
+        .call("template.delete", json!({"template": "bootiso"}))
+        .expect("template.delete");
+    drop(client);
+    drop(session);
+    stop(driver);
+}
+
+/// Cuts an excerpt out of a picture that a run kept, and runs a suite that
+/// waits for it.
+#[test]
+#[ignore = "needs the built application and tauri-driver (docs/DESKTOP.md)"]
+fn an_excerpt_is_cut_and_tested_in_the_window() {
+    let Some(setup) = setup() else { return };
+    let Some(qemu) = std::env::var_os("AVM_TEST_QEMU_DIR") else {
+        eprintln!("skipped: AVM_TEST_QEMU_DIR is not set");
+        return;
+    };
+    let scratch = Scratch::new("dec");
+    let run_dir = scratch.run_dir();
+    let data_dir = scratch.data_dir();
+    let env: [(&str, &OsStr); 3] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", data_dir.as_os_str()),
+        ("AVM_QEMU_DIR", qemu.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+
+    // A run with a picture of what the firmware writes on the screen.
+    let run = RunDir::new(scratch.run_dir()).expect("scratch runtime dir");
+    let mut client = Client::connect(&run, ClientKind::Cli).expect("avmd");
+    client
+        .call("settings.set", json!({"key": "min_free_disk", "value": 0}))
+        .expect("settings.set");
+    let iso = scratch.root.join("boot.iso");
+    std::fs::write(&iso, boot_iso::boot_iso()).unwrap();
+    let new = json!({"name": "bootiso", "guest_os": "linux", "iso": iso, "firmware": "bios",
+                     "ready_text": boot_iso::BOOT_ISO_MESSAGE});
+    client.call("template.create", new).unwrap();
+    wait_until(Duration::from_secs(5 * 60), "the ISO template", || {
+        let t = client
+            .call("template.show", json!({"template": "bootiso"}))
+            .unwrap();
+        assert_ne!(t["state"], "failed", "{t:#}");
+        t["state"] == "ready"
+    });
+    let yaml = "schema: 4\nname: looks\ntargets: [{template: bootiso}]\n\
+                steps: [{name: look, screenshot: start, when_still: true}]\n";
+    client.call("test.run", json!({"yaml": yaml})).unwrap();
+    let last = |client: &mut Client, count: usize| {
+        let runs = client.call("test.runs", json!({})).unwrap();
+        let state = runs[0]["state"].as_str().unwrap().to_owned();
+        assert!(state != "failed" && state != "error", "{runs:#}");
+        runs.as_array().unwrap().len() == count && state == "passed"
+    };
+    wait_until(Duration::from_secs(5 * 60), "the run's end", || {
+        last(&mut client, 1)
+    });
+
+    // The form of a suite of this name offers it.
+    open_view(&session, "Suites");
+    let form_tab = session
+        .find_all("[role=tab]")
+        .into_iter()
+        .find(|t| session.text(t) == "Form")
+        .expect("a Form tab");
+    session.click(&form_tab);
+    session.wait_for("[data-testid=suite-form]", Duration::from_secs(10));
+    let field = |label: &str| labelled_input(&session, "[data-testid=suite-form] label", label);
+    session.type_into(&field("Name"), "looks");
+    session.type_into(&field("Template"), "bootiso");
+    choose_step_kind(&session, "The screen shows");
+    session.click(&button(&session, "Cut out\u{2026}"));
+    session.wait_for(".cut-dialog", Duration::from_secs(10));
+    session.click(&button(&session, "bootiso: start"));
+    let picture = session.wait_for(".cut-picture", Duration::from_secs(10));
+
+    // A frame with the mouse, then by a pixel with the keys.
+    let corner = |axis: &str| {
+        let script = format!(
+            "return Math.round(document.querySelector('.cut-picture').getBoundingClientRect().{axis})"
+        );
+        session.execute(&script).as_i64().unwrap()
+    };
+    let (left, top) = (corner("left"), corner("top"));
+    session.drag((left + 3, top + 2), (left + 92, top + 31));
+    let frame = |session: &Session| -> Vec<i64> {
+        let text = session.text(&session.find(".cut-side [role=status] p").unwrap());
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    let drawn = frame(&session);
+    let near = |n: i64, want: i64| (n - want).abs() <= 1;
+    assert!(
+        drawn.len() == 4 && near(drawn[0], 90) && near(drawn[1], 30) && near(drawn[2], 3),
+        "{drawn:?}"
+    );
+    session.send_keys(&picture, "\u{E014}");
+    assert_eq!(frame(&session)[2], drawn[2] + 1, "one pixel to the right");
+    wait_until(Duration::from_secs(20), "the excerpt", || {
+        session.source().contains("in one place")
+    });
+    assert!(session.find("img.cut-excerpt").is_some());
+    session.type_into(
+        &labelled_input(&session, ".cut-dialog label", "Name"),
+        "bios",
+    );
+    // The suite has no file yet, so there is no place for this one.
+    assert!(session.source().contains("this suite has no file yet"));
+    let waits = session
+        .find_all(".cut-dialog button[disabled]")
+        .into_iter()
+        .any(|b| session.text(&b) == "Save");
+    assert!(waits, "Save waits for the suite's file");
+    if let Some(dir) = std::env::var_os("AVM_TEST_SHOTS") {
+        std::fs::write(PathBuf::from(dir).join("cut.png"), session.screenshot()).unwrap();
+    }
+    let area = frame(&session);
+    session.click(&button(&session, "Cancel"));
+    wait_for_no_dialog(&session);
+
+    // The native dialog that saves a suite cannot be driven through
+    // WebDriver: the page asks for the file as the dialog's Save does
+    // (Vitest's `an_excerpt_is_cut_for_a_step_of_the_form`).
+    let runs = client.call("test.runs", json!({})).unwrap();
+    let shown = client
+        .call("test.show", json!({"run": runs[0]["id"]}))
+        .unwrap();
+    let file = scratch.root.join("pictures").join("bios.png");
+    let params = json!({"method": "picture.cut", "params": {
+        "from": {"run": runs[0]["id"], "picture": shown["targets"][0]["pictures"][0]},
+        "area": [area[2], area[3], area[0], area[1]], "file": file, "replace": false}});
+    let done = session.execute_async(&format!(
+        "const done = arguments[arguments.length - 1]; \
+         window.__TAURI_INTERNALS__.invoke('avmd_call', {params}) \
+          .then((r) => done(String(r.places)), (e) => done(String(e && e.message || e)));"
+    ));
+    assert_eq!(done, "1");
+    session.type_into(&field("Picture"), file.to_str().unwrap());
+    wait_until(Duration::from_secs(10), "a valid suite", || {
+        session.source().contains("The suite is valid.")
+    });
+    session.click(&button(&session, "Run\u{2026}"));
+    session.wait_for(".dialog", Duration::from_secs(10));
+    session.click(&button(&session, "Start run"));
+    wait_until(Duration::from_secs(5 * 60), "the second run's end", || {
+        last(&mut client, 2)
     });
 
     let runs = client.call("test.runs", json!({})).unwrap();
@@ -1730,6 +1986,161 @@ fn guest_password_is(client: &mut Client, vm: &str, password: &str) -> bool {
         )
         .expect("guest.exec");
     r["exit_code"] == 0
+}
+
+/// A template made from a template with a script (ADR-0038): the view names
+/// both, and the dialog for the next one fits the window. The native file
+/// dialog cannot be driven, so the test's client starts the build (the
+/// request of the dialog is Vitest's `a_template_is_made_from_a_template_and_a_script`).
+#[test]
+#[ignore = "needs the built application, tauri-driver, AVM_TEST_QEMU_DIR, AVM_TEST_IMAGE, AVM_TEST_GUEST_TOOLS and the OpenSSH client (docs/DESKTOP.md)"]
+fn a_template_from_a_template_is_followed_in_the_window() {
+    let Some(setup) = setup() else { return };
+    let (Some(qemu), Some(image), Some(tools)) = (
+        std::env::var_os("AVM_TEST_QEMU_DIR"),
+        std::env::var_os("AVM_TEST_IMAGE"),
+        std::env::var_os("AVM_TEST_GUEST_TOOLS"),
+    ) else {
+        eprintln!("skipped: AVM_TEST_QEMU_DIR, AVM_TEST_IMAGE or AVM_TEST_GUEST_TOOLS is not set");
+        return;
+    };
+    let scratch = Scratch::new("dly");
+    let run_dir = scratch.run_dir();
+    let data_dir = scratch.data_dir();
+    let env: [(&str, &OsStr); 4] = [
+        ("AVM_RUNTIME_DIR", run_dir.as_os_str()),
+        ("AVM_DATA_DIR", data_dir.as_os_str()),
+        ("AVM_QEMU_DIR", qemu.as_os_str()),
+        ("AVM_GUEST_TOOLS_DIR", tools.as_os_str()),
+    ];
+    let driver = Driver::start(&setup.tauri_driver, &env);
+    let session = driver.session(&app(&setup.app_dir));
+    session.wait_for("[data-testid=avmd-version]", Duration::from_secs(30));
+    open_view(&session, "Templates");
+
+    let run = RunDir::new(scratch.run_dir()).expect("scratch runtime dir");
+    let mut client = Client::connect(&run, ClientKind::Cli).expect("avmd");
+    let mut build = |request: serde_json::Value, seen: &str| {
+        let made = client
+            .call("template.create", request)
+            .expect("template.create");
+        let mut shown = false;
+        wait_until(Duration::from_secs(15 * 60), "the template build", || {
+            // The window follows the build by itself.
+            shown |= session.source().contains(seen);
+            let t = client
+                .call("template.show", json!({"template": made["id"]}))
+                .unwrap();
+            assert_ne!(t["state"], "failed", "{t:#}");
+            t["state"] == "ready"
+        });
+        assert!(shown, "the window never showed {seen:?}");
+    };
+    build(
+        json!({"name": "deb", "image": image.to_str().unwrap(), "firmware": "bios",
+               "offline": true}),
+        "booting without network access",
+    );
+    let script = scratch.root.join("setup.sh");
+    std::fs::write(
+        &script,
+        "echo unpacking the tool\nsleep 6\necho tool > ~/tool\n",
+    )
+    .unwrap();
+    build(
+        json!({"name": "deb-tool", "from": "deb", "setup": script, "offline": true}),
+        "unpacking the tool",
+    );
+
+    let details = |name: &str| {
+        let link = session
+            .find_all("[data-testid=template-row] button.link")
+            .into_iter()
+            .find(|b| session.text(b) == name)
+            .expect("the template's row");
+        session.click(&link);
+        session.text(&session.wait_for("[data-testid=template-details]", Duration::from_secs(10)))
+    };
+    wait_until(
+        Duration::from_secs(10),
+        "the new template's details",
+        || details("deb-tool").contains("Made from"),
+    );
+    assert!(details("deb").contains("Templates from it"));
+
+    // The dialog, with this template chosen, and its last button in reach.
+    let open = session
+        .find_all("[data-testid=template-details] button")
+        .into_iter()
+        .find(|b| session.text(b) == "New from this template")
+        .expect("the button in the details");
+    session.click(&open);
+    session.wait_for("[role=dialog] select", Duration::from_secs(10));
+    let chosen = session.execute(
+        "const s = document.querySelector('[role=dialog] select');\n\
+         return s.options[s.selectedIndex].textContent",
+    );
+    assert_eq!(chosen, "deb");
+    let reachable = session.execute(
+        "const b = document.querySelector('[role=dialog] button[type=submit]');\n\
+         b.scrollIntoView();\n\
+         const r = b.getBoundingClientRect();\n\
+         return r.top >= 0 && r.bottom <= window.innerHeight",
+    );
+    assert_eq!(reachable, true);
+    if let Some(dir) = std::env::var_os("AVM_TEST_SHOTS") {
+        std::fs::write(
+            Path::new(&dir).join("layer-dialog.png"),
+            session.screenshot(),
+        )
+        .unwrap();
+    }
+    session.click(&dialog_button(&session, "Cancel"));
+
+    // A VM from it, which somebody set up, becomes a template of its own.
+    client
+        .call(
+            "vm.create_from_template",
+            json!({"name": "work", "template": "deb-tool"}),
+        )
+        .unwrap();
+    open_view(&session, "Virtual machines");
+    click_vm_row(&session, "work", "stopped");
+    session.click(&button(&session, "Make a template…"));
+    let name = session.wait_for("[role=dialog] input", Duration::from_secs(10));
+    session.type_into(&name, "mine");
+    if let Some(dir) = std::env::var_os("AVM_TEST_SHOTS") {
+        let file = Path::new(&dir).join("from-vm-dialog.png");
+        std::fs::write(file, session.screenshot()).unwrap();
+    }
+    session.click(&dialog_button(&session, "Start build"));
+    // The window goes to the templates, where the build is followed.
+    let mut seen = false;
+    wait_until(
+        Duration::from_secs(5 * 60),
+        "the template of the VM",
+        || {
+            seen |= session
+                .find_all("[data-testid=template-row]")
+                .iter()
+                .any(|r| session.text(r).contains("mine"));
+            let list = client.call("template.list", json!({})).unwrap();
+            let mine = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "mine");
+            let state = mine.map_or("", |t| t["state"].as_str().unwrap());
+            assert_ne!(state, "failed", "{list:#}");
+            state == "ready"
+        },
+    );
+    assert!(seen, "the window never showed the new template");
+    wait_until(
+        Duration::from_secs(10),
+        "the new template's details",
+        || details("mine").contains("deb-tool"),
+    );
 }
 
 /// A password typed in the wizard is set once the new VM's guest is ready,
@@ -1906,6 +2317,18 @@ fn button(session: &Session, label: &str) -> webdriver::Element {
     }
 }
 
+/// Chooses the kind of the first step in the form of a suite.
+/// The names of the templates are options, too, but of a list without a
+/// `select`: WebKitWebDriver cannot read their text.
+fn choose_step_kind(session: &Session, kind: &str) {
+    let option = session
+        .find_all("[data-testid=suite-form] select option")
+        .into_iter()
+        .find(|o| session.text(o) == kind)
+        .expect("the step kind");
+    session.click(&option);
+}
+
 /// The input or select inside the `css` label whose text starts with
 /// `label`. Found in the page, because not every label holds an input.
 fn labelled_input(session: &Session, css: &str, label: &str) -> webdriver::Element {
@@ -1913,7 +2336,7 @@ fn labelled_input(session: &Session, css: &str, label: &str) -> webdriver::Eleme
         "document.querySelectorAll('[data-e2e]').forEach(e => e.removeAttribute('data-e2e'));\n\
          const l = [...document.querySelectorAll({css:?})]\n\
            .find(l => l.textContent.trim().startsWith({label:?}));\n\
-         const i = l && l.querySelector('input, select');\n\
+         const i = l && l.querySelector('input, select, textarea');\n\
          if (!i) return false;\n\
          i.setAttribute('data-e2e', 'target');\n\
          return true;"

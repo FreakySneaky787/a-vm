@@ -218,16 +218,11 @@ impl Controller {
             return Ok(path.to_path_buf());
         }
         let real = resolve(path).map_err(|e| ControllerError::invalid(format!("{what}: {e}")))?;
-        let own = [self.layout().root(), self.run_root()]
-            .into_iter()
-            .filter_map(|d| std::fs::canonicalize(d).ok());
-        for dir in own {
-            if real.starts_with(&dir) {
-                return Err(ControllerError::NotAllowed(format!(
-                    "{what} {} is inside A-VM's own data; agents cannot use it",
-                    path.display()
-                )));
-            }
+        if self.is_own_data(&real) {
+            return Err(ControllerError::NotAllowed(format!(
+                "{what} {} is inside A-VM's own data; agents cannot use it",
+                path.display()
+            )));
         }
         let allowed = self.mcp_allowed_dirs()?;
         let scope: Vec<PathBuf> = caller
@@ -252,6 +247,15 @@ impl Controller {
                 allowed.join(", ")
             }
         )))
+    }
+
+    /// Whether a [resolved](resolve) path is in A-VM's data or runtime
+    /// directory.
+    pub(crate) fn is_own_data(&self, real: &Path) -> bool {
+        [self.layout().root(), self.run_root()]
+            .into_iter()
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .any(|own| real.starts_with(own))
     }
 
     fn run_root(&self) -> &Path {

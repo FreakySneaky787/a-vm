@@ -8,7 +8,8 @@ import { ENDED, runs, type RunView } from "../../api/runs";
 import { useLinkRefresh } from "../../api/useLinkRefresh";
 import { failed, REFRESH, type Load } from "../../api/useVmList";
 import { formatTime, shortId } from "../format";
-import { duration, RunDetails, statusClass } from "./RunDetails";
+import { duration, RunDetails } from "./RunDetails";
+import { statusClass } from "./status";
 import { StartRunDialog } from "./StartRunDialog";
 import { runTexts as t } from "./texts";
 import "../vms/vms.css";
@@ -111,6 +112,7 @@ export function RunsView({
             load();
           }}
           onChanged={() => load()}
+          onOpen={onSelect}
         />
       )}
       {starting && (

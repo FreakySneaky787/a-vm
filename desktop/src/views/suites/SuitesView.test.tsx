@@ -28,10 +28,10 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function show() {
+function show(props: { olderAvmd?: boolean } = {}) {
   render(
     <ToastProvider>
-      <SuitesView onOpenRun={(id) => opened.push(id)} />
+      <SuitesView onOpenRun={(id) => opened.push(id)} {...props} />
     </ToastProvider>,
   );
 }
@@ -51,6 +51,22 @@ function paramsOf(method: string): unknown[] {
     .filter((c) => (c[0] === "avmd_call" ? c[1].method === method : c[0] === method))
     .map((c) => (c[0] === "avmd_call" ? c[1].params : c[1]));
 }
+
+test("a_valid_suite_shows_its_notes", async () => {
+  tauri.answer({
+    "template.list": [],
+    "test.validate": { ...VALID, notes: [{ path: "artifacts[0].path", message: "starts in the home folder" }] },
+  });
+  show();
+  await screen.findByText("The suite is valid.");
+  type("schema: 1\nname: x\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\nartifacts:\n  - path: out\n");
+  fireEvent.click(await screen.findByRole("button", { name: "artifacts[0].path: starts in the home folder" }));
+  screen.getByText("Probably not meant like this:");
+  const v = editor();
+  expect(v.state.doc.lineAt(v.state.selection.main.head).number).toBe(6);
+  // It is no error, so nothing is marked as one.
+  expect(screen.getByTestId("suite-yaml").querySelector(".cm-lintRange-error")).toBeNull();
+});
 
 test("typing_checks_the_text_and_marks_its_findings", async () => {
   tauri.answer({
@@ -385,4 +401,119 @@ test("the_same_suite_opened_again_still_shows_in_the_form", async () => {
   rerender(view({ yaml: "name: wc\n" }));
   await waitFor(() => expect(tauri.callsOf("test.parse")).toBe(2));
   await screen.findByTestId("suite-form");
+});
+
+/** Opens the file in the form; `test.render` writes the name and the helpers. */
+async function openedForm(suite: Suite) {
+  open.mockResolvedValue(FILE);
+  tauri.answer({
+    "template.list": [],
+    "test.validate": VALID,
+    read_suite_file: { path: FILE, text: "opened", modified_ms: 1 },
+    write_suite_file: (p: unknown) => ({ path: FILE, text: (p as { text: string }).text, modified_ms: 2 }),
+    "test.parse": { suite, issues: [] },
+    "test.render": (p: unknown) => {
+      const s = (p as { suite: Suite }).suite;
+      return { yaml: `${s.name} ${(s.helpers ?? []).map((h) => h.name).join()}`, issues: [] };
+    },
+  });
+  show();
+  fireEvent.click(screen.getByRole("button", { name: "Open\u2026" }));
+  await screen.findByText(FILE);
+  fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+  return screen.findByTestId("suite-form");
+}
+
+test("saving_with_the_keyboard_takes_the_name_that_is_being_typed", async () => {
+  const form = await openedForm({ ...SUITE, schema: 4, helpers: [{ name: "server", template: "deb" }] });
+  const name = within(form).getByDisplayValue("server");
+  name.focus();
+  fireEvent.change(name, { target: { value: "db" } });
+  fireEvent.keyDown(name, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(paramsOf("write_suite_file")).toHaveLength(1));
+  expect(paramsOf("write_suite_file")[0]).toMatchObject({ text: "wc db" });
+  // Typing goes on where it was.
+  expect(document.activeElement).toBe(within(form).getByDisplayValue("db"));
+});
+
+test("a_change_of_a_moment_ago_is_saved_and_run", async () => {
+  const form = await openedForm(SUITE);
+  fireEvent.change(within(form).getByDisplayValue("wc"), { target: { value: "new" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(paramsOf("write_suite_file")).toHaveLength(1));
+  expect(paramsOf("write_suite_file")[0]).toMatchObject({ text: "new " });
+
+  // The same for a run, and for what would drop the change.
+  fireEvent.change(within(form).getByDisplayValue("new"), { target: { value: "newer" } });
+  fireEvent.click(screen.getByRole("button", { name: "New" }));
+  expect(await screen.findByRole("button", { name: "Discard" })).toBeTruthy();
+});
+
+const LOOKS: Suite = { schema: 4, name: "wc", targets: [{ template: "deb" }], steps: [{ name: "look", shows: "" }] };
+/** The form of a suite with a step that waits for a picture. */
+async function openLooks(props: { olderAvmd?: boolean } = {}) {
+  open.mockResolvedValueOnce(FILE);
+  tauri.answer({
+    "template.list": [],
+    "test.validate": VALID,
+    "test.parse": { suite: LOOKS, issues: [] },
+    "test.render": (p: unknown) => ({ yaml: JSON.stringify((p as { suite: Suite }).suite), issues: [] }),
+    read_suite_file: { path: FILE, text: "schema: 4\n", modified_ms: 1 },
+    "vm.list": [{ id: "v1", name: "web", state: "running" }],
+    "test.runs": [],
+    "vm.screen": { width: 200, height: 100, picture_id: "p1", png_base64: "c2NyZWVu" },
+    "picture.cut": { width: 64, height: 32, places: 1, png_base64: "Y3V0" },
+  });
+  show(props);
+  fireEvent.click(await screen.findByRole("button", { name: "Open…" }));
+  await waitFor(() => expect(screen.getByTestId("suite-path").textContent).toBe(FILE));
+  fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+  return await screen.findByRole("group", { name: "look" });
+}
+
+test("an_excerpt_is_cut_for_a_step_of_the_form", async () => {
+  const look = await openLooks();
+  fireEvent.click(within(look).getByRole("button", { name: "Cut out…" }));
+  fireEvent.click(await screen.findByRole("button", { name: "web" }));
+  fireEvent.keyDown(await screen.findByRole("application"), { key: "ArrowRight" });
+  await screen.findByText("in one place");
+  fireEvent.change(screen.getByLabelText(/^Name/, { selector: ".dialog input" }), { target: { value: "ok" } });
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }));
+  await screen.findByText("Saved as pictures/ok.png next to the suite.");
+  expect(paramsOf("picture.cut").at(-1)).toMatchObject({ file: "C:\\p\\pictures\\ok.png" });
+  expect((within(look).getByLabelText(/^Picture/) as HTMLInputElement).value).toBe("pictures/ok.png");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(editor().state.doc.toString()).toContain('"shows":"pictures/ok.png"'));
+});
+
+test("a_chosen_picture_is_written_as_a_path_from_the_suite", async () => {
+  const look = await openLooks({ olderAvmd: true });
+  // An older avmd cannot cut.
+  expect(within(look).queryByRole("button", { name: "Cut out…" })).toBeNull();
+  open.mockResolvedValueOnce("C:\\p\\pictures\\menu.png");
+  fireEvent.click(within(look).getByRole("button", { name: "Choose…" }));
+  await waitFor(() => expect((within(look).getByLabelText(/^Picture/) as HTMLInputElement).value).toBe("pictures/menu.png"));
+  // It starts where the suite is.
+  expect(open.mock.calls.at(-1)![0]).toMatchObject({ defaultPath: "C:\\p", filters: [{ extensions: ["png"] }] });
+});
+
+test("a_suite_that_cannot_be_saved_says_so_where_the_excerpt_is_cut", async () => {
+  tauri.answer({
+    "template.list": [],
+    "test.validate": VALID,
+    "test.parse": { suite: LOOKS, issues: [] },
+    "vm.list": [],
+    "test.runs": [],
+    write_suite_file: () => {
+      throw { kind: "io", message: "access denied" };
+    },
+  });
+  save.mockResolvedValue("C:\\p\\suite.yaml");
+  show();
+  fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+  const look = await screen.findByRole("group", { name: "look" });
+  fireEvent.click(within(look).getByRole("button", { name: "Cut out…" }));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save as…" }));
+  await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("access denied"));
 });

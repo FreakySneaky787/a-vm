@@ -36,6 +36,7 @@ use avm_guest::{
     split_windows_guest_path, windows_download_op, windows_upload_op,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::Caller;
 use crate::exec::GuestProcess;
@@ -106,6 +107,9 @@ pub struct TransferResult {
     pub skipped_paths: Vec<String>,
     pub excluded: u64,
     pub seconds: f64,
+    /// For an upload, what [`write_tar`] says about what was sent.
+    #[serde(skip)]
+    pub(crate) content_sha256: Option<String>,
 }
 
 /// Progress for a caller; returning `false` from the callback means the
@@ -255,8 +259,15 @@ impl UploadPlan {
         }
     }
 
-    pub(crate) fn into_result(self, vm_id: String, seconds: f64) -> TransferResult {
+    /// `content` is the digest that [`write_tar`] returned.
+    pub(crate) fn into_result(
+        self,
+        vm_id: String,
+        content: String,
+        seconds: f64,
+    ) -> TransferResult {
         TransferResult {
+            content_sha256: Some(content),
             vm_id,
             kind: if self.dirs > 0 { "directory" } else { "file" },
             files: self.files,
@@ -479,6 +490,7 @@ impl Extract {
 
     pub(crate) fn into_result(self, vm_id: String, seconds: f64) -> TransferResult {
         TransferResult {
+            content_sha256: None,
             vm_id,
             kind: if self.kind == Some(EntryKind::Dir) {
                 "directory"
@@ -721,26 +733,49 @@ pub(crate) type WorkerResult<T> = std::result::Result<T, WorkerError>;
 
 /// A host file being sent; remembers whether reading it failed, so that a
 /// read error is told apart from a write error into the session.
-struct HostFile<R> {
+struct HostFile<'a, R> {
     inner: R,
     failed: bool,
+    /// Gets what was read, too.
+    digest: Option<&'a mut Sha256>,
 }
 
-impl<R: Read> Read for HostFile<R> {
+impl<R: Read> Read for HostFile<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read(buf).inspect_err(|_| self.failed = true)
+        let n = self.inner.read(buf).inspect_err(|_| self.failed = true)?;
+        if let Some(digest) = &mut self.digest {
+            digest.update(&buf[..n]);
+        }
+        Ok(n)
     }
 }
 
-/// Writes the planned entries as a tar stream to `out`.
+/// Whether an entry is Git's own: every checkout of a commit has other
+/// files there.
+fn is_git(path: &str) -> bool {
+    path.split('/').any(|part| part == ".git")
+}
+
+/// Writes the planned entries as a tar stream to `out`. Also returns the
+/// SHA-256 of what was sent (hex): the names, modes and contents, without
+/// the times and Git's own files, so that two runs on the same project can
+/// be told from runs on a changed one (ADR-0040).
 pub(crate) fn write_tar<W: Write>(
     entries: &[Planned],
     out: W,
     on_file: &mut dyn FnMut(),
-) -> WorkerResult<W> {
+) -> WorkerResult<(W, String)> {
     let mut w = tar::Writer::new(out);
+    let mut sent = Sha256::new();
     let send = |e: io::Error| WorkerError::Stream(format!("sending to the guest failed: {e}"));
     for e in entries {
+        let counts = !is_git(&e.path);
+        if counts {
+            let kind = if e.dir { "dir" } else { "file" };
+            // Lengths first: no two trees give the same bytes.
+            sent.update(format!("{kind} {:o} {} {}\n", e.mode, e.size, e.path.len()));
+            sent.update(&e.path);
+        }
         if e.dir {
             w.dir(&e.path, e.mode, e.mtime).map_err(send)?;
         } else {
@@ -749,6 +784,7 @@ pub(crate) fn write_tar<W: Write>(
             let mut data = HostFile {
                 inner: BufReader::new(f),
                 failed: false,
+                digest: counts.then_some(&mut sent),
             };
             if let Err(err) = w.file(&e.path, e.mode, e.mtime, e.size, &mut data) {
                 // A short file is reported by the writer itself.
@@ -763,7 +799,12 @@ pub(crate) fn write_tar<W: Write>(
             on_file();
         }
     }
-    w.finish().map_err(send)
+    let out = w.finish().map_err(send)?;
+    Ok((out, hex(&sent.finalize())))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Runs `worker` against a started session and watches the timeout and
@@ -1029,7 +1070,7 @@ impl Controller {
         let counters = Counters::default();
         let (bytes, files) = (Arc::clone(&counters.bytes), Arc::clone(&counters.files));
         let entries = std::mem::take(&mut plan.entries);
-        let worker = std::thread::spawn(move || -> WorkerResult<()> {
+        let worker = std::thread::spawn(move || -> WorkerResult<String> {
             let out = BufWriter::with_capacity(
                 256 << 10,
                 Counting {
@@ -1038,12 +1079,12 @@ impl Controller {
                 },
             );
             // Dropping the writer closes the guest's stdin: tar finishes.
-            write_tar(&entries, out, &mut || {
+            let (_, content) = write_tar(&entries, out, &mut || {
                 files.fetch_add(1, Ordering::Relaxed);
             })?;
-            Ok(())
+            Ok(content)
         });
-        supervise(
+        let content = supervise(
             process,
             worker,
             stderr,
@@ -1053,7 +1094,7 @@ impl Controller {
             &target.user,
         )
         .map_err(ControllerError::Failed)?;
-        Ok(plan.into_result(vm_id, started.elapsed().as_secs_f64()))
+        Ok(plan.into_result(vm_id, content, started.elapsed().as_secs_f64()))
     }
 
     /// Copies a guest file or directory to the host (`guest.download`).
@@ -1229,6 +1270,31 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(plan.skipped_paths, ["link"]);
         }
+        // What is in the tree decides the digest, not when it was written,
+        // and not what Git keeps for itself.
+        let digest = || {
+            let plan = plan_upload(&dir, "proj", &["target".into()]).unwrap();
+            write_tar(&plan.entries, io::sink(), &mut || {}).unwrap().1
+        };
+        let before = digest();
+        assert_eq!(before.len(), 64);
+        fs::write(dir.join("src/x.o"), b"obj").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH;
+        let file = fs::File::options().write(true).open(dir.join("src/x.o"));
+        file.unwrap().set_modified(old).unwrap();
+        fs::create_dir_all(dir.join("src/.git/objects")).unwrap();
+        fs::write(dir.join("src/.git/HEAD"), b"ref").unwrap();
+        assert_eq!(digest(), before);
+        fs::write(dir.join("src/x.o"), b"obk").unwrap();
+        let changed = digest();
+        assert_ne!(changed, before);
+        fs::rename(dir.join("src/x.o"), dir.join("src/y.o")).unwrap();
+        assert_ne!(digest(), changed);
+        fs::rename(dir.join("src/y.o"), dir.join("src/x.o")).unwrap();
+        assert_eq!(digest(), changed);
+        fs::create_dir(dir.join("empty")).unwrap();
+        assert_ne!(digest(), changed);
+        fs::remove_dir(dir.join("empty")).unwrap();
         let file = plan_upload(&dir.join("ü.txt"), "renamed", &[]).unwrap();
         assert_eq!(file.entries[0].path, "renamed");
         assert!(plan_upload(&dir.join("missing"), "x", &[]).is_err());

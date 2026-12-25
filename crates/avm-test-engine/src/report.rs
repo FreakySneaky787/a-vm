@@ -13,6 +13,9 @@
 use avm_domain::{RunMode, RunState, StepResult, TargetState};
 use serde::Serialize;
 
+use crate::history::Flaky;
+use crate::html::flaky_text;
+
 /// The version of the `report.json` format.
 pub const REPORT_SCHEMA: u32 = 1;
 
@@ -73,6 +76,10 @@ pub struct TargetReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm_name: Option<String>,
     pub vm_preserved: bool,
+    /// Its further VMs (ADR-0041); what they are made of is in the
+    /// environment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<HelperReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +90,24 @@ pub struct TargetReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<serde_json::Value>,
     pub steps: Vec<StepReport>,
+    /// The pictures of its screens, relative to the run directory, in the
+    /// order they were made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
+    /// What else is among its artifacts, relative to the run directory: the
+    /// files and folders from the guest in the order of the suite, then
+    /// A-VM's own, such as the serial log.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
+/// A further VM of a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelperReport {
+    pub name: String,
+    pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_name: Option<String>,
 }
 
 /// One step of a target.
@@ -92,6 +117,9 @@ pub struct StepReport {
     /// `setup` or `test`.
     pub phase: String,
     pub name: String,
+    /// The helper it ran on; absent for the target's own VM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
     pub result: StepResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -100,11 +128,43 @@ pub struct StepReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub assertions: Vec<AssertionReport>,
+    /// The step passed and did not pass on the same input (ADR-0040).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flaky: Option<Flaky>,
     /// The step's logs, relative to the run directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout_log: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_log: Option<String>,
+}
+
+impl StepReport {
+    /// The step's name and where it ran, for people.
+    pub(crate) fn title(&self) -> String {
+        match &self.on {
+            Some(on) => format!("{} (on {on})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl TargetReport {
+    /// The templates of all its VMs, the target's own first.
+    pub(crate) fn templates(&self) -> Vec<String> {
+        let helpers = self.helpers.iter();
+        std::iter::once(self.template.clone())
+            .chain(helpers.map(|h| format!("{} ({})", h.template, h.name)))
+            .collect()
+    }
+
+    /// The VMs that were kept for inspection.
+    pub(crate) fn kept_vms(&self) -> Vec<&str> {
+        let all = self.vm_name.iter();
+        all.chain(self.helpers.iter().filter_map(|h| h.vm_name.as_ref()))
+            .filter(|_| self.vm_preserved)
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 /// One check of a step.
@@ -137,7 +197,7 @@ pub fn junit_xml(report: &RunReport) -> String {
         let (mut t_failures, mut t_errors, mut t_skipped) = (0usize, 0usize, 0usize);
         let classname = format!("{}.{}", report.suite_name, t.name);
         for step in &t.steps {
-            let name = format!("[{}] {}", step.phase, step.name);
+            let name = format!("[{}] {}", step.phase, step.title());
             let mut body = String::new();
             let message = step.message.as_deref().unwrap_or("");
             match step.result {
@@ -279,7 +339,11 @@ fn markdown(report: &RunReport, tail: Option<Tail<'_>>) -> String {
         out.push_str(&format!(
             "| {} | {} | {} {} | {} | {} |\n",
             md_text(&t.name),
-            md_code(&t.template),
+            t.templates()
+                .iter()
+                .map(|t| md_code(t))
+                .collect::<Vec<_>>()
+                .join(", "),
             badge(t.state.as_str()),
             t.state.as_str(),
             step_counts(&t.steps),
@@ -297,12 +361,15 @@ fn markdown(report: &RunReport, tail: Option<Tail<'_>>) -> String {
         if let Some(e) = &t.error {
             out.push_str(&format!("**Error:** {}\n\n", md_text(e)));
         }
-        if t.vm_preserved
-            && let Some(vm) = &t.vm_name
-        {
+        let kept: Vec<_> = t.kept_vms().into_iter().map(md_code).collect();
+        if !kept.is_empty() {
             out.push_str(&format!(
-                "The VM {} was kept for inspection.\n\n",
-                md_code(vm)
+                "The {} {} for inspection.\n\n",
+                if kept.len() == 1 { "VM" } else { "VMs" },
+                match kept.as_slice() {
+                    [one] => format!("{one} was kept"),
+                    many => format!("{} were kept", many.join(", ")),
+                }
             ));
         }
         if !t.steps.is_empty() {
@@ -315,7 +382,7 @@ fn markdown(report: &RunReport, tail: Option<Tail<'_>>) -> String {
                     "| {} | {} {} | {} {} | {} | {} |\n",
                     s.idx,
                     md_text(&s.phase),
-                    md_text(&s.name),
+                    md_text(&s.title()),
                     badge(s.result.as_str()),
                     s.result.as_str(),
                     s.exit_code.map(|c| c.to_string()).unwrap_or_default(),
@@ -333,9 +400,12 @@ fn markdown(report: &RunReport, tail: Option<Tail<'_>>) -> String {
                 "\n#### {} [{}] {}: {}\n\n",
                 badge(s.result.as_str()),
                 md_text(&s.phase),
-                md_text(&s.name),
+                md_text(&s.title()),
                 s.result.as_str()
             ));
+            if let Some(f) = &s.flaky {
+                out.push_str(&format!("**{}**\n\n", md_text(&flaky_text(f))));
+            }
             if let Some(m) = &s.message {
                 out.push_str(&format!("{}\n\n", md_text(m)));
             }
@@ -400,7 +470,7 @@ fn step_counts(steps: &[StepReport]) -> String {
     }
 }
 
-fn short_id(id: &str) -> &str {
+pub(crate) fn short_id(id: &str) -> &str {
     let mut end = id.len().min(8);
     while !id.is_char_boundary(end) {
         end -= 1;
@@ -408,7 +478,7 @@ fn short_id(id: &str) -> &str {
     &id[..end]
 }
 
-fn duration(s: f64) -> String {
+pub(crate) fn duration(s: f64) -> String {
     if !s.is_finite() || s < 0.0 {
         String::new()
     } else if s < 60.0 {
@@ -480,7 +550,7 @@ fn longest_run(s: &str, c: char) -> usize {
 }
 
 /// The last `max` bytes of `s`, starting at a line if possible.
-fn cut_front(s: &str, max: usize) -> &str {
+pub(crate) fn cut_front(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
     }
@@ -612,6 +682,11 @@ pub(crate) mod tests {
                 passed: result != StepResult::Fail,
                 detail: Some("exit code 3, expected 0".into()),
             }],
+            on: None,
+            flaky: (result == StepResult::Fail).then_some(Flaky {
+                passed: 2,
+                not_passed: 1,
+            }),
             stdout_log: Some("logs/0-a/00-build.stdout".into()),
             stderr_log: None,
         };
@@ -625,11 +700,14 @@ pub(crate) mod tests {
             error: error.map(Into::into),
             vm_name: None,
             vm_preserved: false,
+            helpers: Vec::new(),
             started_ms: Some(1),
             finished_ms: Some(2),
             seconds: Some(12.5),
             environment: Some(serde_json::json!({"accelerator": "whpx"})),
             steps,
+            pictures: Vec::new(),
+            artifacts: Vec::new(),
         };
         RunReport {
             schema: REPORT_SCHEMA,
@@ -747,7 +825,10 @@ pub(crate) mod tests {
         // The failed step: message, failed check, log tail in a fence
         // that the log's own backticks cannot close.
         assert!(
-            md.contains("#### ❌ [test] test line: fail\n\nexit code 3\n\n"),
+            md.contains(
+                "#### ❌ [test] test line: fail\n\n**flaky: passed 2 of 3 runs on the same files \
+                 and the same template**\n\nexit code 3\n\n"
+            ),
             "{md}"
         );
         assert!(md.contains("- failed check: exit code 3, expected 0\n"));
@@ -804,6 +885,49 @@ pub(crate) mod tests {
         assert_eq!(cut_front("one\ntwo\nthree", 8), "three");
         assert_eq!(cut_front("ab", 8), "ab");
         assert_eq!(short_id("ä€"), "ä€");
+    }
+
+    #[test]
+    fn every_report_names_the_vm_of_a_step() {
+        let mut r = sample();
+        r.targets.truncate(1);
+        let t = &mut r.targets[0];
+        t.vm_preserved = true;
+        t.vm_name = Some("run-1-a".into());
+        t.helpers = vec![HelperReport {
+            name: "server".into(),
+            template: "win".into(),
+            vm_name: Some("run-1-a-server".into()),
+        }];
+        for s in &mut t.steps {
+            s.name = "go".into();
+            s.on = Some("server".into());
+        }
+        let md = report_markdown(&r, &|_| None, 1 << 20);
+        assert!(md.contains("| a | `deb`, `win (server)` |"), "{md}");
+        assert!(
+            md.contains("The VMs `run-1-a`, `run-1-a-server` were kept for inspection."),
+            "{md}"
+        );
+        assert!(md.contains("go (on server)"), "{md}");
+        assert!(junit_xml(&r).contains("] go (on server)\""));
+        let json: serde_json::Value = serde_json::from_str(&report_json(&r)).unwrap();
+        assert_eq!(json["targets"][0]["helpers"][0]["template"], "win");
+        assert_eq!(json["targets"][0]["steps"][0]["on"], "server");
+        let history = crate::RunHistory {
+            suite_name: "t".into(),
+            suite_file: None,
+            runs: Vec::new(),
+            steps: Vec::new(),
+        };
+        let html = crate::report_html(&r, &history, &|_| None, &|_| None, 1 << 20);
+        for part in [
+            "<code>win (server)</code>",
+            "go (on server)",
+            "<code>run-1-a-server</code>",
+        ] {
+            assert!(html.contains(part), "{part} not in {html}");
+        }
     }
 
     /// Writes the sample's `junit.xml` for `scripts/check-junit.py`.

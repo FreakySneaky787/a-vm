@@ -10,17 +10,13 @@ import { useToast } from "../../shell/toasts";
 import { formatTime, shortId } from "../format";
 import { ConfirmDialog } from "../vms/ConfirmDialog";
 import { appendOutput, applyEvent, applyWaiting, Decoders, outputKey, terminalText, type Outputs, type Waiting } from "./live";
+import { HistorySection } from "./HistorySection";
+import { statusClass } from "./status";
 import { runTexts as t } from "./texts";
 import "./runs.css";
 
 /** avmd's code for a run that does not exist (`codes::NOT_FOUND`). */
 const NOT_FOUND = -32010;
-
-/** The status class of a run, target or step state. */
-export function statusClass(state: string): string | undefined {
-  const s = { pass: "passed", fail: "failed" }[state] ?? state;
-  return ["passed", "failed", "error", "running", "queued"].includes(s) ? `status-${s}` : undefined;
-}
 
 export function duration(from?: number, to?: number): string {
   if (from == null) return "";
@@ -32,12 +28,15 @@ export function RunDetails({
   id,
   onGone,
   onChanged,
+  onOpen,
 }: {
   id: string;
   /** The run was deleted. */
   onGone: () => void;
   /** The run's state changed; the list reloads. */
   onChanged: () => void;
+  /** Another run of the history was chosen. */
+  onOpen: (run: string) => void;
 }) {
   const [run, setRun] = useState<RunView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,6 +135,7 @@ export function RunDetails({
             {t.cancel}
           </button>
         )}
+        {run.html && <button onClick={() => void act(t.openReport, runs.openReport(run.id), () => {})}>{t.openReport}</button>}
         <button onClick={() => void act(t.openFolder, runs.openFolder(run.id), () => {})}>{t.openFolder}</button>
         {ended && (
           <button className="danger" onClick={() => setConfirm("remove")}>
@@ -174,6 +174,7 @@ export function RunDetails({
           ended={ended}
         />
       ))}
+      {ended && <HistorySection run={run.id} onOpen={onOpen} />}
       <ConfirmDialog
         open={confirm === "cancel"}
         title={t.cancelTitle(run.suite_name)}
@@ -221,6 +222,16 @@ function TargetSection({
           {t.vm}: <span className="mono">{target.vm_name}</span> {target.vm_preserved ? t.kept : ""}
         </p>
       )}
+      {(target.helpers ?? []).map((h) => (
+        <p className="muted" key={h.name}>
+          {t.helper(h.name, h.template)}
+          {h.vm_name && (
+            <>
+              : <span className="mono">{h.vm_name}</span> {target.vm_preserved ? t.kept : ""}
+            </>
+          )}
+        </p>
+      ))}
       {target.error && <p className="issue mono">{target.error}</p>}
       {target.steps.length > 0 && (
         <table>
@@ -237,7 +248,7 @@ function TargetSection({
             {target.steps.map((s) => (
               <tr key={s.idx} data-testid="run-step">
                 <td>{s.phase}</td>
-                <td>{s.name}</td>
+                <td>{t.stepOn(s.name, s.on)}</td>
                 <td>
                   <span className={statusClass(s.result || "running")}>{s.result || t.running}</span>
                 </td>

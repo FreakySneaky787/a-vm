@@ -57,3 +57,14 @@ test("palette_shows_empty_state", () => {
   expect(second).not.toHaveBeenCalled();
   expect(screen.getByRole("dialog")).toBeTruthy();
 });
+
+test("the_palette_stays_closed_in_front_of_another_dialog", () => {
+  render(
+    <>
+      <CommandPalette commands={[]} />
+      <div role="dialog" data-state="open" />
+    </>,
+  );
+  open();
+  expect(screen.queryByRole("combobox")).toBeNull();
+});

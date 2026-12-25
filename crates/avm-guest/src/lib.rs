@@ -15,6 +15,8 @@ pub mod qga;
 pub mod serialshell;
 pub mod ssh;
 pub mod tar;
+pub mod testnet;
+pub mod windesktop;
 pub mod windows;
 pub mod winops;
 
@@ -24,12 +26,17 @@ pub use cloudinit::{
 pub use exec::{GuestCommand, GuestCommandResult};
 pub use password::{
     MAX_PASSWORD_CHARS, check_guest_password, linux_password_input, linux_set_password_command,
-    windows_set_password_op,
+    windows_forget_password_script, windows_set_password_op,
 };
 pub use ssh::{
     LINUX_BASH_WRAPPER, LINUX_EXEC_WRAPPER, SshKeyPair, SshTarget, find_openssh_tool,
-    generate_ed25519, is_env_name, linux_download_command, linux_exec_command,
-    linux_upload_command, split_guest_path, write_known_hosts,
+    generate_ed25519, is_env_name, linux_download_command, linux_exec_command, linux_seal_command,
+    linux_upload_command, remote_command_line, split_guest_path, write_known_hosts,
+};
+pub use windesktop::{
+    LOGIN_CLOSED, LOGIN_NOT_OPENED, LOGIN_OTHER_ACCOUNT, LOGIN_WRONG_PASSWORD, LoginLine,
+    LoginPassword, OPEN_NO_DESKTOP, OPEN_REFUSED, Started, login_line, started_line,
+    windows_login_op, windows_open_op,
 };
 pub use windows::{WindowsUnattend, write_setup_files};
 pub use winops::{

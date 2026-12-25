@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use avm_test_spec::input::{ScreenAction, parse_step_actions};
 use avm_test_spec::{
-    DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_STEP_TIMEOUT_SECS, EnvValue, Expect, Family, Shell, Step,
-    Suite,
+    DEFAULT_RUN_TIMEOUT_SECS, DEFAULT_STEP_TIMEOUT_SECS, EnvValue, Expect, Family, NetworkFault,
+    PowerFault, Shell, Step, Suite,
 };
 
 /// Setup steps prepare the guest; a failure there is an infrastructure
@@ -44,17 +45,34 @@ pub enum Command {
     Script { shell: Shell, text: String },
     /// Wait for output on the VM's first serial port.
     WaitSerial(SerialPattern),
-    /// Save the screen with the run's artifacts as `screenshot-<name>.png`.
-    Screenshot { name: String },
+    /// Save the screen with the run's artifacts as `screenshot-<name>.png`,
+    /// once it stood still if `when_still`.
+    Screenshot { name: String, when_still: bool },
     /// Press keys, after the screen stood still if `when_still`.
     Keys { keys: Vec<String>, when_still: bool },
+    /// Use the mouse and the keyboard, with the secrets in their places.
+    Input {
+        actions: Vec<ScreenAction>,
+        when_still: bool,
+    },
+    /// Wait until the screen shows the excerpt in this file, as the suite
+    /// names it.
+    Shows { picture: String },
+    /// Open the desktop of the template's account.
+    Login,
+    /// Start a program on the desktop.
+    Open { program: String, args: Vec<String> },
     /// Turn the VM off, take its ISO out and start it from its disk.
     BootDisk,
+    /// Break or repair the VM's connection to the test network.
+    Network(NetworkFault),
+    /// Cut the VM's power, or start it again and wait until it is ready.
+    Power(PowerFault),
 }
 
 impl Command {
     /// Whether the step runs a command in the guest (`run`, `script`).
-    /// The other kinds work from the host: serial port, screen, keyboard.
+    /// The other kinds pass or fail by themselves.
     pub fn runs_in_guest(&self) -> bool {
         matches!(self, Command::Run { .. } | Command::Script { .. })
     }
@@ -71,7 +89,25 @@ impl Command {
             Command::BootDisk => {
                 format!("the VM was not turned off and started from its disk within {secs} s")
             }
-            Command::Keys { .. } => format!("the screen did not stand still within {secs} s"),
+            Command::Power(PowerFault::Restore) => {
+                format!("the VM was not ready again within {secs} s")
+            }
+            Command::Keys { .. } | Command::Screenshot { .. } => {
+                format!("the screen did not stand still within {secs} s")
+            }
+            Command::Shows { picture } => {
+                format!("{picture:?} was not on the screen within {secs} s")
+            }
+            Command::Input { when_still, .. } => {
+                let first = if *when_still {
+                    "the screen did not stand still, or the input was not finished,"
+                } else {
+                    "the input was not finished"
+                };
+                format!("{first} within {secs} s")
+            }
+            Command::Login => format!("the desktop was not open within {secs} s"),
+            Command::Open { .. } => format!("the program was not started within {secs} s"),
             _ => format!("timed out after {secs} s"),
         }
     }
@@ -83,6 +119,8 @@ pub struct PlannedStep {
     pub phase: Phase,
     /// The step's name, or `setup N` / `step N` by its place in the suite.
     pub name: String,
+    /// The helper it runs on; `None` is the target's own VM.
+    pub on: Option<String>,
     pub command: Command,
     /// Guest working directory; `None` is the account's home.
     pub cwd: Option<String>,
@@ -127,6 +165,17 @@ pub struct Upload {
     pub exclude: Vec<String>,
 }
 
+/// A guest path to download after the steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedArtifact {
+    pub path: String,
+    /// The helper it is on; `None` is the target's own VM.
+    pub on: Option<String>,
+    /// What to say when there is nothing at `path`
+    /// ([`avm_test_spec::artifact_hint`]).
+    pub hint: Option<String>,
+}
+
 /// Everything one target runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetPlan {
@@ -134,8 +183,7 @@ pub struct TargetPlan {
     pub upload: Option<Upload>,
     /// Setup steps first, then test steps; only those for `family`.
     pub steps: Vec<PlannedStep>,
-    /// Guest paths to download after the steps.
-    pub artifacts: Vec<String>,
+    pub artifacts: Vec<PlannedArtifact>,
     pub timeout_secs: u32,
     /// Keep the VM when the target fails or errors.
     pub preserve: bool,
@@ -158,6 +206,12 @@ fn env_of(
     (env, secret)
 }
 
+/// A program and its arguments.
+fn words(words: &[String]) -> (String, Vec<String>) {
+    let mut words = words.iter().cloned();
+    (words.next().unwrap_or_default(), words.collect())
+}
+
 fn planned(
     suite: &Suite,
     step: &Step,
@@ -171,20 +225,42 @@ fn planned(
     } else if let Some(pattern) = &step.serial_matches {
         Command::WaitSerial(SerialPattern::Matches(pattern.clone()))
     } else if let Some(name) = &step.screenshot {
-        Command::Screenshot { name: name.clone() }
+        Command::Screenshot {
+            name: name.clone(),
+            when_still: step.when_still,
+        }
     } else if let Some(keys) = &step.keys {
         Command::Keys {
             keys: keys.clone(),
             when_still: step.when_still,
         }
+    } else if let Some(actions) = &step.input {
+        let secret = |name: &str| suite.secret(step, name).map(str::to_owned);
+        Command::Input {
+            actions: parse_step_actions(actions, &secret).expect("a suite that was checked"),
+            when_still: step.when_still,
+        }
+    } else if let Some(picture) = &step.shows {
+        Command::Shows {
+            picture: picture.clone(),
+        }
+    } else if step.login.is_some() {
+        Command::Login
+    } else if let Some(open) = &step.open {
+        let (program, args) = words(open);
+        Command::Open { program, args }
     } else if step.boot.is_some() {
         Command::BootDisk
+    } else if let Some(fault) = step.network {
+        Command::Network(fault)
+    } else if let Some(fault) = step.power {
+        Command::Power(fault)
     } else {
         match (&step.run, &step.script) {
-            (Some(run), _) => Command::Run {
-                program: run.first().cloned().unwrap_or_default(),
-                args: run.iter().skip(1).cloned().collect(),
-            },
+            (Some(run), _) => {
+                let (program, args) = words(run);
+                Command::Run { program, args }
+            }
             (None, script) => Command::Script {
                 shell: step.shell.unwrap_or_else(|| family.default_shell()),
                 text: script.clone().unwrap_or_default(),
@@ -198,6 +274,7 @@ fn planned(
             .name
             .clone()
             .unwrap_or_else(|| format!("{} {}", phase_word(phase), position + 1)),
+        on: step.on.clone(),
         command,
         cwd: step.cwd.clone().or_else(|| default_cwd.map(str::to_owned)),
         env,
@@ -215,12 +292,14 @@ fn phase_word(phase: Phase) -> &'static str {
     }
 }
 
-/// The plan of one target of a validated suite. `project_dir` is the
+/// The plan of one target of a validated suite. `helpers` are the guest
+/// families of the suite's helpers, in their order; `project_dir` is the
 /// project directory `test.validate` resolved; `preserve` is the run's
 /// `--preserve`, which adds to the suite's `preserve_on_failure`.
 pub fn plan_target(
     suite: &Suite,
     family: Family,
+    helpers: &[Family],
     project_dir: Option<&Path>,
     preserve: bool,
 ) -> TargetPlan {
@@ -234,11 +313,20 @@ pub fn plan_target(
             exclude: p.exclude.clone(),
         });
     let default_cwd = upload.as_ref().map(|u| u.dest.as_str());
+    let family_of = |on: &Option<String>| {
+        let helper = suite.helpers.iter().zip(helpers);
+        helper
+            .filter(|(h, _)| Some(&h.name) == on.as_ref())
+            .map(|(_, f)| *f)
+            .next()
+            .unwrap_or(family)
+    };
     let mut steps = Vec::new();
     for (phase, list) in [(Phase::Setup, &suite.setup), (Phase::Test, &suite.steps)] {
         for (i, step) in list.iter().enumerate() {
             if step.applies_to(family) {
-                steps.push(planned(suite, step, phase, i, family, default_cwd));
+                let runs_on = family_of(&step.on);
+                steps.push(planned(suite, step, phase, i, runs_on, default_cwd));
             }
         }
     }
@@ -250,7 +338,11 @@ pub fn plan_target(
             .artifacts
             .iter()
             .filter(|a| a.when.is_none_or(|w| w == family))
-            .map(|a| a.path.clone())
+            .map(|a| PlannedArtifact {
+                path: a.path.clone(),
+                on: a.on.clone(),
+                hint: avm_test_spec::artifact_hint(suite, &a.path),
+            })
             .collect(),
         timeout_secs: suite.timeout_secs.unwrap_or(DEFAULT_RUN_TIMEOUT_SECS),
         preserve: preserve || suite.preserve_on_failure,

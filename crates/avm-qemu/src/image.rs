@@ -256,16 +256,94 @@ pub fn copy_qcow2(
     target: &Path,
     progress: &mut dyn FnMut(f64) -> bool,
 ) -> Result<(), String> {
-    if target.exists() {
-        return Err(format!("target already exists: {}", target.display()));
-    }
-    let mut args = vec!["convert", "-p", "-f", "qcow2", "-O", "qcow2"];
+    let mut on = Vec::new();
     if let Some(base) = base {
         if !base.is_absolute() {
             return Err(format!("base path must be absolute: {}", base.display()));
         }
-        args.extend(["-B", utf8_path(base)?, "-F", "qcow2"]);
+        on = vec!["-B", utf8_path(base)?, "-F", "qcow2"];
     }
+    convert_current(runtime, source, "qcow2", &on, target, progress)
+}
+
+/// The formats [`export_qcow2`] writes.
+pub const EXPORT_FORMATS: &[&str] = &["qcow2", "vmdk", "vhdx"];
+
+/// Writes the current state of the qcow2 image `source`, with everything it
+/// lies on and without its snapshots, into the new image `target` of
+/// `format` (one of [`EXPORT_FORMATS`]). `progress` and errors: as for
+/// [`copy_qcow2`].
+pub fn export_qcow2(
+    runtime: &QemuRuntime,
+    source: &Path,
+    format: &str,
+    target: &Path,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<(), String> {
+    if !EXPORT_FORMATS.contains(&format) {
+        return Err(format!("cannot write the format {format:?}"));
+    }
+    convert_current(runtime, source, format, &[], target, progress)?;
+    if format == "vhdx"
+        && let Err(e) = unsparse(target)
+    {
+        let _ = std::fs::remove_file(target);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Hyper-V refuses a sparse file, which `qemu-img` makes on Windows.
+#[cfg(windows)]
+fn unsparse(file: &Path) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+
+    let sparse = || {
+        std::fs::metadata(file)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))
+    };
+    if !sparse()? {
+        return Ok(());
+    }
+    let fsutil = avm_domain::host_resources::system_dir()
+        .map_err(|e| format!("cannot find Windows' system directory: {e}"))?
+        .join("fsutil.exe");
+    let args = ["sparse", "setflag", utf8_path(file)?, "0"];
+    // It writes the zeros that the file only pretended to have.
+    let out = run_probe(&fsutil, &args, CONVERT_TIMEOUT)?;
+    if !out.success || sparse()? {
+        return Err(format!(
+            "cannot make {} a file that Hyper-V reads: {} {}",
+            file.display(),
+            out.stdout.trim(),
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn unsparse(_file: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// `qemu-img convert` of the current state of the qcow2 image `source` into
+/// the new image `target`, with the further arguments `on`.
+fn convert_current(
+    runtime: &QemuRuntime,
+    source: &Path,
+    format: &str,
+    on: &[&str],
+    target: &Path,
+    progress: &mut dyn FnMut(f64) -> bool,
+) -> Result<(), String> {
+    if target.exists() {
+        return Err(format!("target already exists: {}", target.display()));
+    }
+    let mut args = vec!["convert", "-p", "-f", "qcow2", "-O", format];
+    args.extend(on);
     args.extend([utf8_path(source)?, utf8_path(target)?]);
     let mut percent = 0.0;
     let end = run_tool(&runtime.img, &args, CONVERT_TIMEOUT, &mut |text| {

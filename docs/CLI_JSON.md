@@ -60,11 +60,16 @@ Fields that are not optional are always present. Enumerations list their values 
 | `avm vm snapshot restore` | `Vm` |
 | `avm vm snapshot delete` | `Vm` |
 | `avm vm clone` | `Vm`: the copy |
+| `avm vm export` | `VmExported` |
 | `avm vm start` | `Vm`, once it runs |
 | `avm vm exec` | `ExecResult` (with `--json` the output is not streamed; it is in the result as base64) |
 | `avm vm cp` | `TransferResult` |
 | `avm vm wait-ready` | `GuestReady` |
 | `avm vm set-password` | `PasswordSet` |
+| `avm vm screenshot` | `Screenshot` |
+| `avm vm input` | `InputDone` |
+| `avm vm login` | `LoggedIn` |
+| `avm vm open` | `Opened` |
 | `avm vm pause` | `Vm` |
 | `avm vm resume` | `Vm` |
 | `avm vm stop` | `Vm`: after the VM has stopped, or at once with `--no-wait` (state `shutting_down`) |
@@ -98,8 +103,10 @@ Fields that are not optional are always present. Enumerations list their values 
 | `avm test watch` | `Run`, once the run has ended |
 | `avm test runs` | `[Run]`, newest first, with empty `steps` |
 | `avm test show` | `Run` |
-| `avm test report` | `RunReport`; without `--json` the Markdown text itself |
+| `avm test report` | `RunReport`; without `--json` the text itself |
+| `avm test history` | `RunHistory` |
 | `avm test delete-run` | `RunDeleted` |
+| `avm picture cut` | `Excerpt` |
 | `avm settings list` | `[Setting]` |
 | `avm settings set` | `Setting` |
 | `avm settings reset` | `Setting` |
@@ -267,6 +274,14 @@ One line of `avm events`.
 | `live_iso` | `LiveIsoView?` | for VMs from an ISO template, which boot its ISO as it is |
 | `snapshots` | `[Snapshot]` | newest first |
 | `restoring` | `string?` | the snapshot the VM was going back to when that was interrupted; until it goes back again, it cannot start |
+| `screen_used` | `ScreenUse?` | the agent that last looked at the screen or used it, since the VM's start |
+
+### `ScreenUse`
+
+| Field | Type | Description |
+|---|---|---|
+| `by` | `string` | the agent's name, as it gave it |
+| `at_ms` | `integer` | |
 
 ### `Snapshot`
 
@@ -402,6 +417,23 @@ The versioned VM configuration.
 | `detached_disks` | `[string]` | disk ids kept with `--keep-disks` |
 | `leftover_files` | `[string]` | files that could not be deleted |
 
+### `VmExported`
+
+The file, and what another program has to be told to start the system in it.
+
+| Field | Type | Description |
+|---|---|---|
+| `vm` | `string` | the VM's name |
+| `path` | `string` | the new file |
+| `format` | `string` | `qcow2`, `vmdk` or `vhdx` |
+| `file_bytes` | `integer` | the length of the file |
+| `size_bytes` | `integer` | the size of the disk in it |
+| `guest_os` | `string` | `linux` or `windows11` |
+| `firmware` | `string` | as in `VmConfig` |
+| `disk_bus` | `string` | the controller the guest had its disk on, as in `VmConfig` |
+| `vcpus` | `integer` | |
+| `memory_mib` | `integer` | |
+
 ### `VmLogs`
 
 | Field | Type | Description |
@@ -473,6 +505,54 @@ The versioned VM configuration.
 | `vm_name` | `string` | |
 | `user` | `string` | the guest account whose password was set; never the password itself |
 
+### `Screenshot`
+
+| Field | Type | Description |
+|---|---|---|
+| `vm_id` | `string` | |
+| `vm_name` | `string` | |
+| `width` | `integer` | in pixels |
+| `height` | `integer` | |
+| `still` | `boolean?` | whether the screen stood still; missing with `--wait 0` |
+| `picture_id` | `string?` | names this picture for `avm picture cut --vm <vm> --picture <picture_id>`; A-VM keeps the last three of each running VM |
+| `file` | `string` | the PNG file |
+| `bytes` | `integer` | its length |
+
+### `Excerpt`
+
+| Field | Type | Description |
+|---|---|---|
+| `width` | `integer` | in pixels |
+| `height` | `integer` | |
+| `places` | `integer?` | in how many places the picture shows it, up to 100; missing if it took too long to count them. A click needs exactly one |
+| `file` | `string` | the PNG file |
+
+### `InputDone`
+
+| Field | Type | Description |
+|---|---|---|
+| `vm_id` | `string` | |
+| `vm_name` | `string` | |
+| `actions` | `integer` | how many were done: all of them |
+
+### `LoggedIn`
+
+| Field | Type | Description |
+|---|---|---|
+| `vm_id` | `string` | |
+| `vm_name` | `string` | |
+| `user` | `string` | the guest account whose desktop it is; never its password |
+| `opened` | `boolean` | `false`: it was open already, and nothing was done |
+
+### `Opened`
+
+| Field | Type | Description |
+|---|---|---|
+| `vm_id` | `string` | |
+| `vm_name` | `string` | |
+| `pid` | `integer?` | the process it began with; missing if a program that ran already took over, and while Windows asks |
+| `asks` | `boolean` | the program has not started: Windows asks something on the screen first |
+
 ### `Disk`
 
 | Field | Type | Description |
@@ -540,12 +620,16 @@ The versioned VM configuration.
 | `disk_sha512` | `string?` | once it is ready |
 | `firmware` | `string` | as in `VmConfig` |
 | `guest_user` | `string` | |
-| `source` | `string` | the image or ISO it was built from |
+| `source` | `string` | the image, ISO, template or VM it was built from |
 | `guest_agent` | `string?` | Linux: `pinned`, `package_manager` or `none` |
 | `error` | `string?` | why the build failed |
 | `created_ms` | `integer` | |
 | `ready_ms` | `integer?` | |
-| `vms` | `[string]` | VM ids made from it |
+| `vms` | `[string]` | names of the VMs made from it |
+| `parent` | `string?` | the template it lies on: made from it with a setup script, or from a VM of it; its name |
+| `parent_id` | `string?` | its id |
+| `setup_sha256` | `string?` | SHA-256 of the setup script, if there was one |
+| `children` | `[string]` | names of the templates made from it; it cannot be deleted while there are any |
 | `kind` | `string` | `disk`, or `live_iso` for an ISO its VMs boot as it is |
 | `boot_menu_enter` | `boolean?` | ISO templates: Enter is pressed at a still boot menu |
 | `ready_text` | `string?` | ISO templates: the serial text that makes VMs ready |
@@ -640,7 +724,9 @@ The versioned VM configuration.
 | `spec_hash` | `string?` | |
 | `project_dir` | `string?` | |
 | `targets` | `[SuiteTarget]` | |
+| `helpers` | `[SuiteTarget]?` | the further VMs that every target gets; absent without |
 | `issues` | `[SuiteIssue]` | empty when valid |
+| `notes` | `[SuiteIssue]?` | what is probably not meant as it is written; the suite runs anyway; absent without |
 
 ### `SuiteTarget`
 
@@ -678,6 +764,7 @@ The versioned VM configuration.
 | `dir` | `string` | logs, artifacts and reports |
 | `report` | `string?` | `report.json`, once the run has ended |
 | `junit` | `string?` | `junit.xml`, once the run has ended |
+| `html` | `string?` | `report.html`, once the run has ended |
 | `targets` | `[RunTarget]` | |
 
 ### `RunTarget`
@@ -695,7 +782,19 @@ The versioned VM configuration.
 | `vm_preserved` | `boolean` | the VM was kept (`--preserve` or `preserve_on_failure`) |
 | `started_ms` | `integer?` | |
 | `finished_ms` | `integer?` | |
+| `helpers` | `[RunHelper]?` | the target's further VMs; absent without. They are kept or deleted with its own |
 | `steps` | `[RunStep]` | |
+| `pictures` | `[string]?` | once the run has ended, but not from `test runs`: the pictures that the target's steps kept, relative to the run's `dir`; absent without |
+
+### `RunHelper`
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | `string` | |
+| `template` | `string` | |
+| `template_id` | `string?` | |
+| `vm_id` | `string?` | |
+| `vm_name` | `string?` | |
 
 ### `RunStep`
 
@@ -709,6 +808,7 @@ The versioned VM configuration.
 | `seconds` | `number?` | |
 | `message` | `string?` | |
 | `assertions` | `[Assertion]?` | the checks of the step's `expect` |
+| `on` | `string?` | the helper it ran on; absent for the target's own VM |
 
 ### `Assertion`
 
@@ -723,8 +823,45 @@ The versioned VM configuration.
 | Field | Type | Description |
 |---|---|---|
 | `id` | `string` | the run |
-| `format` | `string` | `markdown` |
+| `format` | `string` | `markdown` or `html` |
 | `text` | `string` | the report, at most `--limit-bytes` bytes |
+
+### `RunHistory`
+
+| Field | Type | Description |
+|---|---|---|
+| `suite_name` | `string` | |
+| `suite_file` | `string?` | |
+| `runs` | `[HistoryRun]` | the ended runs of the suite, newest first |
+| `steps` | `[HistoryStep]` | |
+
+### `HistoryRun`
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | `string` | |
+| `state` | `string` | as in `Run` |
+| `created_ms` | `integer` | |
+| `seconds` | `number?` | |
+
+### `HistoryStep`
+
+| Field | Type | Description |
+|---|---|---|
+| `target` | `string` | the target's name |
+| `phase` | `string` | `setup` or `test` |
+| `name` | `string` | |
+| `results` | `[string?]` | the step's result in each of `runs`, as in `RunStep`; `null` where the step was not |
+| `flaky` | `Flaky?` | the step passed and did not pass on the same input |
+
+### `Flaky`
+
+How often a step passed and did not pass with the same suite, project files, template and environment.
+
+| Field | Type | Description |
+|---|---|---|
+| `passed` | `integer` | |
+| `not_passed` | `integer` | |
 
 ### `RunDeleted`
 
@@ -783,7 +920,7 @@ The JSON Schema (draft 2020-12) of test suites.
 
 | Field | Type | Description |
 |---|---|---|
-| `key` | `string` | `max_concurrent_runs`, `max_vcpus`, `max_guest_ram`, `min_free_disk` or `max_artifact_bytes` |
+| `key` | `string` | `max_concurrent_runs`, `max_vcpus`, `max_guest_ram`, `min_free_disk`, `max_artifact_bytes` or `keep_runs` |
 | `value` | `integer` | |
 | `default` | `integer` | |
 | `set` | `boolean` | differs from the default because it was set |

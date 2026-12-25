@@ -18,7 +18,10 @@ mod machine;
 mod qemu;
 pub mod serialline;
 pub mod supervisor;
+pub mod switch;
 
-pub use machine::{Backend, LaunchRequest, LogFile, Machine, MachineEvent, SetupVolume};
+pub use machine::{
+    Backend, InputEvent, LaunchRequest, LogFile, Machine, MachineEvent, POINTER_MAX, SetupVolume,
+};
 pub use qemu::{QemuBackend, vnc_socket};
 pub use supervisor::{Command, Reply, Sink, Update};

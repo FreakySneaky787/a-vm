@@ -280,6 +280,24 @@ fn the_data_of_an_older_release_keeps_working() {
     }
     run_suite(&mut cli);
 
+    // A template of the old release is good enough to build on (ADR-0038).
+    let setup = avmd.data_dir().parent().unwrap().join("tool.sh");
+    std::fs::write(&setup, "echo there > ~/tool\n").unwrap();
+    build(
+        &mut cli,
+        json!({"name": "deb-tool", "from": "deb", "setup": setup, "offline": true}),
+    );
+    call(
+        &mut cli,
+        "vm.create_from_template",
+        json!({"name": "layered", "template": "deb-tool"}),
+    );
+    start_ready(&mut cli, "layered");
+    assert_eq!(sh(&mut cli, "layered", "cat tool"), "there");
+    stop(&mut cli, "layered");
+    call(&mut cli, "vm.delete", json!({"vm": "layered"}));
+    call(&mut cli, "template.delete", json!({"template": "deb-tool"}));
+
     // What the old release made can be removed, too.
     call(&mut cli, "test.delete_run", json!({ "run": run }));
     for vm in ["work", "busy", "copy", "live", "plain"] {
@@ -337,18 +355,24 @@ fn an_older_avmd_is_named_and_refuses_newer_data() {
     let mut cli = avmd.client(ClientKind::Cli);
     call(&mut cli, "vm.create", json!({"name": "a"}));
     let version = cli.server().server_version.clone();
-    match cli.call("support.report", json!({})) {
-        Err(ClientError::Rpc(e)) => {
-            assert!(e.message.contains(&version), "{e}");
-            assert!(e.message.contains("older"), "{e}");
+    let suite = "schema: 99\nname: s\ntargets: [{template: t}]\nsteps: [{run: [x]}]\n";
+    for (method, params) in [
+        // Stand for what comes with later builds, whatever the old one knows.
+        ("no.such_method", json!({})),
+        ("test.run", json!({ "yaml": suite })),
+        // New since 0.1.0-alpha.2 (protocol 1.42): fields of a known method.
+        (
+            "template.create",
+            json!({"name": "t", "from": "deb", "setup": env_path("AVM_TEST_OLD_RELEASE")}),
+        ),
+    ] {
+        match cli.call(method, params) {
+            Err(ClientError::Rpc(e)) => {
+                assert!(e.message.contains(&version), "{method}: {e}");
+                assert!(e.message.contains("older"), "{method}: {e}");
+            }
+            other => panic!("{method}: {other:?}"),
         }
-        other => panic!("{other:?}"),
-    }
-    // A suite schema the old release does not know.
-    let suite = "schema: 3\nname: s\ntargets: [{template: t}]\nsteps: [{boot: disk}]\n";
-    match cli.call("test.run", json!({ "yaml": suite })) {
-        Err(ClientError::Rpc(e)) => assert!(e.message.contains("older"), "{e}"),
-        other => panic!("{other:?}"),
     }
     drop(cli);
 

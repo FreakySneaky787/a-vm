@@ -12,5 +12,8 @@ avm-domain = { path = "../avm-domain" }
 avm-qemu = { path = "../avm-qemu" }
 serde_json = "1"
 
+[dev-dependencies]
+avm-ipc = { path = "../avm-ipc" }
+
 [lints]
 workspace = true

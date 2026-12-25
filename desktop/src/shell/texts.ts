@@ -2,6 +2,10 @@
 // The shell's UI texts (PHASE5_PLAN.md D10: English, one module per area).
 
 export const texts = {
+  viewError: {
+    body: "This view cannot be shown because of an error in A-VM. The other views still work, and your virtual machines and test runs are not affected.",
+    retry: "Try again",
+  },
   appName: "A-VM",
   nav: { dashboard: "Dashboard", vms: "Virtual machines", templates: "Templates", runs: "Test runs", suites: "Suites", agents: "Agents", audit: "Audit log", settings: "Settings" },
   navLabel: "Views",

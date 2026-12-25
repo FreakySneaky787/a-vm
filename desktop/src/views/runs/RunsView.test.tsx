@@ -87,6 +87,34 @@ test("a_finished_run_shows_its_steps_and_failed_checks", async () => {
   expect(tauri.invoke.mock.calls.some((c) => c[0] === "avmd_stream")).toBe(false);
 });
 
+test("a_run_with_helpers_says_where_a_step_ran", async () => {
+  const done = run("failed", {
+    finished_ms: 5000,
+    targets: [
+      {
+        idx: 0,
+        name: "debian",
+        template: "deb",
+        state: "failed",
+        vm_name: "run-r1-0-debian",
+        vm_preserved: true,
+        helpers: [{ name: "server", template: "win11", vm_name: "run-r1-0-debian-server" }],
+        steps: [
+          { idx: 0, phase: "setup", name: "serve", result: "pass", exit_code: 0, seconds: 1.2, on: "server" },
+          { idx: 1, phase: "test", name: "ask", result: "fail", exit_code: 1, seconds: 0.3 },
+        ],
+      },
+    ],
+  });
+  tauri.answer({ "test.runs": [done], "test.show": done });
+  show("r1-aaaaaaaa");
+  const target = await screen.findByTestId("run-target");
+  const steps = within(target).getAllByTestId("run-step");
+  expect(steps[0]!.textContent).toContain("serve (on server)");
+  expect(steps[1]!.textContent).not.toContain("(on");
+  expect(target.textContent).toContain("Helper server (win11): run-r1-0-debian-server (kept)");
+});
+
 test("a_running_run_is_followed_live_until_it_ends", async () => {
   const ended = run("passed", {
     finished_ms: 5000,
@@ -256,6 +284,27 @@ test("targets_without_their_template_are_left_out_and_the_rest_can_run", async (
   });
 });
 
+test("the_notes_on_a_suite_do_not_stop_it", async () => {
+  open.mockResolvedValue("C:\\p\\suite.yaml");
+  tauri.answer({
+    "test.runs": [],
+    "vm.list": [],
+    "test.validate": {
+      valid: true,
+      name: "s",
+      targets: [{ name: "deb", template: "deb", template_id: "t1" }],
+      issues: [],
+      notes: [{ path: "artifacts[0].path", message: "starts in the home folder" }],
+    },
+  });
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Start run…" }));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Choose…" }));
+  await within(dialog).findByText("artifacts[0].path: starts in the home folder");
+  expect((within(dialog).getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
 test("a_suite_with_other_errors_stays_blocked", async () => {
   open.mockResolvedValue("C:\\p\\suite.yaml");
   tauri.answer({
@@ -318,4 +367,61 @@ test("a_broken_stream_shows_the_run_as_avmd_has_it_now", async () => {
   await stream({ kind: "error", error: { message: "connection reset" } });
   await waitFor(() => expect(screen.getByTestId("run-detail-state").textContent).toBe("error"));
   expect(screen.queryByRole("button", { name: "Cancel run" })).toBeNull();
+});
+
+const history = {
+  suite_name: "wordcount",
+  runs: [
+    { id: "r2-bbbbbbbb", state: "failed", created_ms: 3 },
+    { id: "r1-aaaaaaaa", state: "passed", created_ms: 1, seconds: 2 },
+  ],
+  steps: [
+    { target: "debian", phase: "setup", name: "install", results: ["pass", "pass"] },
+    { target: "debian", phase: "test", name: "count", results: ["fail", null], flaky: { passed: 3, not_passed: 1 } },
+  ],
+};
+
+test("an_ended_run_shows_how_its_steps_went_before", async () => {
+  tauri.answer({ "test.runs": [], "test.show": run("passed", { finished_ms: 3 }), "test.history": history });
+  const { rerender } = show("r1-aaaaaaaa");
+  const table = await screen.findByRole("table", { name: "History" });
+  expect(tauri.invoke).toHaveBeenCalledWith("avmd_call", expect.objectContaining({ method: "test.history", params: { run: "r1-aaaaaaaa", limit: 20 } }));
+  const rows = within(table).getAllByRole("row").map((r) => within(r).queryAllByRole("cell").map((c) => c.textContent));
+  // The runs, then a row per step; an empty cell where a step was not.
+  expect(rows[1]).toEqual(["failed", "passed"]);
+  expect(rows[2]).toEqual(["pass", "pass"]);
+  expect(rows[3]).toEqual(["fail", ""]);
+  expect(table.textContent).toContain("passed 3 of 4 runs");
+  expect(within(table).getByText("this run")).toBeTruthy();
+  // The other run is one click away.
+  fireEvent.click(within(table).getByRole("button", { name: /r2-bbbbb/ }));
+  rerender();
+  expect(selected).toBe("r2-bbbbbbbb");
+});
+
+test("there_is_no_history_for_a_first_or_an_unfinished_run", async () => {
+  tauri.answer({ "test.runs": [], "test.show": run("passed", { finished_ms: 3 }), "test.history": { ...history, runs: history.runs.slice(1) } });
+  show("r1-aaaaaaaa");
+  await waitFor(() => expect(tauri.callsOf("test.history")).toBe(1));
+  expect(screen.queryByRole("table", { name: "History" })).toBeNull();
+  cleanup();
+  // An older avmd does not know the method: no error for that.
+  tauri.answer({ "test.runs": [], "test.show": run("passed", { finished_ms: 3 }) });
+  show("r1-aaaaaaaa");
+  await waitFor(() => expect(tauri.callsOf("test.history")).toBe(2));
+  await screen.findByTestId("run-details");
+  expect(screen.getByTestId("run-details").textContent).not.toContain("no test.history");
+});
+
+test("the_report_of_an_ended_run_opens_in_the_browser", async () => {
+  tauri.answer({ "test.runs": [], "test.show": run("passed", { html: "C:\\data\\runs\\r1\\report.html" }), "test.history": history, open_run_report: null });
+  show("r1-aaaaaaaa");
+  fireEvent.click(await screen.findByRole("button", { name: "Open report" }));
+  await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("open_run_report", { run: "r1-aaaaaaaa" }));
+  cleanup();
+  // Runs of an older avmd have none.
+  tauri.answer({ "test.runs": [], "test.show": run("passed"), "test.history": history });
+  show("r1-aaaaaaaa");
+  await screen.findByRole("button", { name: "Open folder" });
+  expect(screen.queryByRole("button", { name: "Open report" })).toBeNull();
 });

@@ -79,7 +79,10 @@ pub fn starter(template: &str, login: bool, ready_text: Option<&str>) -> Suite {
         targets: vec![Target {
             template: template.to_owned(),
             name: None,
+            vcpus: None,
+            memory_mib: None,
         }],
+        helpers: Vec::new(),
         env: BTreeMap::new(),
         setup: Vec::new(),
         steps,

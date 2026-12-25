@@ -5,12 +5,15 @@
 // The details come from `vm.show`, from action results and from events:
 // - an event sets the state at once and asks `vm.show` again;
 // - only the newest `vm.show` answer counts;
+// - while the VM runs, `vm.show` is asked every REFRESH_MS, because an agent's
+//   use of the screen is no event;
 // - an action's answer is shown only if no event of this VM arrived while it
 //   was on its way (it may be older than the event), and `vm.show` follows
 //   every action, so the details end up current either way.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AvmdError } from "../../api/avmd";
 import type { VmDetail, VmEvent } from "../../api/types";
+import { REFRESH_MS } from "../../api/useLinkRefresh";
 import { vms } from "../../api/vms";
 import { useToast } from "../../shell/toasts";
 import { formatMemory, formatTime, shortId } from "../format";
@@ -18,6 +21,8 @@ import { actionsFor } from "./actions";
 import { useReport } from "../report/ReportContext";
 import { reportTexts } from "../report/texts";
 import { CloneDialog } from "./CloneDialog";
+import { ExportDialog } from "./ExportDialog";
+import { TemplateDialog } from "./TemplateDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DeleteDialog } from "./DeleteDialog";
 import { ConsoleSection } from "./ConsoleSection";
@@ -42,6 +47,7 @@ export function VmDetails({
   onGone,
   onChanged,
   openConsole = false,
+  onOpenTemplates = () => undefined,
 }: {
   id: string;
   /** The newest VM event; the details follow events of this VM. */
@@ -52,6 +58,8 @@ export function VmDetails({
   onChanged: () => void;
   /** Open the console once the VM runs (after the wizard started it). */
   openConsole?: boolean;
+  /** Shows the templates, once one is made from this VM. */
+  onOpenTemplates?: () => void;
 }) {
   const [shown, setShown] = useState<Shown>({ phase: "loading" });
   const [busy, setBusy] = useState(false);
@@ -60,6 +68,8 @@ export function VmDetails({
   const [settingPassword, setSettingPassword] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [cloning, setCloning] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [makingTemplate, setMakingTemplate] = useState(false);
   const toast = useToast();
   const openReport = useReport();
   const latest = useRef(0);
@@ -78,9 +88,9 @@ export function VmDetails({
     [onGone],
   );
 
-  const load = useCallback(() => {
+  const load = useCallback((start = true) => {
     const mine = ++latest.current;
-    vms.show(id).then(
+    vms.show(id, start ? undefined : { start }).then(
       (vm) => mine === latest.current && setShown({ phase: "loaded", vm }),
       (e: unknown) => {
         if (mine !== latest.current || failure(e)) return;
@@ -101,6 +111,14 @@ export function VmDetails({
     setShown((cur) => (cur.phase === "loaded" ? { phase: "loaded", vm: { ...cur.vm, state: lastEvent.state } } : cur));
     load();
   }, [lastEvent, id, load]);
+
+  const running = shown.phase === "loaded" && shown.vm.state === "running";
+  useEffect(() => {
+    if (!running) return;
+    // Never starts avmd: that is the user's action.
+    const timer = setInterval(() => load(false), REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [running, load]);
 
   if (shown.phase === "loading") return <p className="muted">{t.loading}</p>;
   if (shown.phase === "gone") return <p className="muted">{t.gone}</p>;
@@ -179,6 +197,13 @@ export function VmDetails({
           {t.actions.clone}
         </button>
         <button
+          onClick={() => setExporting(true)}
+          disabled={busy || !canChange || vm.disks.length === 0}
+          title={allowed.change ? undefined : t.changeHint}
+        >
+          {t.actions.export}
+        </button>
+        <button
           className="danger"
           onClick={() => setDeleting(true)}
           disabled={busy || !allowed.change}
@@ -195,6 +220,15 @@ export function VmDetails({
             title={vm.state === "running" ? undefined : t.password.needsRunning}
           >
             {t.password.action}
+          </button>
+        )}
+        {vm.guest?.template && (
+          <button
+            onClick={() => setMakingTemplate(true)}
+            disabled={busy || !canChange || vm.disks.length === 0}
+            title={allowed.change ? undefined : t.changeHint}
+          >
+            {t.template.action}
           </button>
         )}
         <button onClick={() => openReport({ kind: "vm", id: vm.id })}>{reportTexts.open}</button>
@@ -215,7 +249,11 @@ export function VmDetails({
           }}
         />
       )}
+      {exporting && <ExportDialog vm={vm} onClose={() => setExporting(false)} />}
       {cloning && <CloneDialog vm={vm} onClose={() => setCloning(false)} onCloned={onChanged} />}
+      {makingTemplate && (
+        <TemplateDialog vm={vm} onClose={() => setMakingTemplate(false)} onStarted={onOpenTemplates} />
+      )}
       {deleting && <DeleteDialog vm={vm} open onClose={() => setDeleting(false)} onDeleted={onGone} />}
       <ConfirmDialog
         open={confirmStop}

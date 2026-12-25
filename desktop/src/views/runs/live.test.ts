@@ -22,8 +22,8 @@ test("steps_appear_and_finish_as_their_events_come", () => {
   let r = applyEvent(run(), { event: "target", run_id: "r1", target: 0, name: "debian", state: "running" });
   expect(r.state).toBe("running");
   expect(r.targets[0]!.state).toBe("running");
-  r = applyEvent(r, { event: "step_started", run_id: "r1", target: 0, step: 0, name: "build", phase: "test" });
-  expect(r.targets[0]!.steps).toEqual([{ idx: 0, phase: "test", name: "build", result: "" }]);
+  r = applyEvent(r, { event: "step_started", run_id: "r1", target: 0, step: 0, name: "build", phase: "test", on: "server" });
+  expect(r.targets[0]!.steps).toEqual([{ idx: 0, phase: "test", name: "build", result: "", on: "server" }]);
   r = applyEvent(r, {
     event: "step_finished",
     run_id: "r1",

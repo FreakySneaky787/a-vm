@@ -43,3 +43,46 @@ test("app_shows_banner_and_start_command_only_while_disconnected", async () => {
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   expect(paletteLabels().some((l) => l.includes("Start avmd"))).toBe(false);
 });
+
+/** Opens the templates with an answer that the view cannot draw. */
+async function openBrokenTemplates() {
+  const broken = { id: "t1", name: "deb", state: "ready", guest_os: "linux", created_ms: 1, vms: [], source: {} };
+  tauri.answer({ version, doctor, "vm.list": [], "test.runs": [], "template.list": [broken], note_crash: null });
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Templates" }));
+  return screen.findByTestId("view-error");
+}
+
+test("a_view_that_fails_leaves_the_rest_of_the_window", async () => {
+  // React reports what it caught; the test's output stays clean.
+  const noise = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const failed = await openBrokenTemplates();
+  expect(within(failed).getByRole("heading").textContent).toBe("Templates");
+  expect(failed.textContent).toMatch(/not valid as a React child/);
+  // The next problem report says what happened.
+  const noted = tauri.invoke.mock.calls.filter(([cmd]) => cmd === "note_crash");
+  expect(noted).toHaveLength(1);
+  expect((noted[0]![1] as { message: string }).message).toMatch(/^The view Templates failed: [^]*TemplatesView/);
+
+  // Every other view works.
+  fireEvent.click(screen.getByRole("button", { name: "Virtual machines" }));
+  expect(await screen.findByTestId("vm-empty")).toBeTruthy();
+  expect(screen.queryByTestId("view-error")).toBeNull();
+  expect(paletteLabels().length).toBeGreaterThan(3);
+  noise.mockRestore();
+});
+
+test("a_failed_view_can_be_tried_again_or_reported", async () => {
+  const noise = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const failed = await openBrokenTemplates();
+  fireEvent.click(within(failed).getByRole("button", { name: "Report a problem…" }));
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  tauri.answer({ version, doctor, "vm.list": [], "test.runs": [], "template.list": [] });
+  fireEvent.click(within(failed).getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("button", { name: "New Linux template" })).toBeTruthy();
+  expect(screen.queryByTestId("view-error")).toBeNull();
+  noise.mockRestore();
+});

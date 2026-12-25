@@ -34,8 +34,9 @@ pub fn call_timeout(method: &str) -> Option<Duration> {
     match method {
         "media.add" | "media.verify" | "vm.import" => Some(Duration::from_secs(4 * 3600)),
         // Seconds as a rule; a large disk on a slow drive takes longer, and
-        // `avmd` does not end it half-way. `vm.clone` reports its progress.
-        "snapshot.create" | "snapshot.restore" | "snapshot.delete" | "vm.clone" => {
+        // `avmd` does not end it half-way. `vm.clone` and `vm.export` report their
+        // progress.
+        "snapshot.create" | "snapshot.restore" | "snapshot.delete" | "vm.clone" | "vm.export" => {
             Some(Duration::from_secs(4 * 3600))
         }
         // At most an hour of waiting, plus the last probe.

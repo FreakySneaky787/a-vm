@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "vitest";
-import { applyDetection, argsOf, projectPathFor, envOf, envRows, exitCodeText, hasComments, listOf, parseExitCode, parseSeconds, prune, withExpect } from "./model";
+import { applyDetection, argsOf, projectPathFor, envOf, envRows, exitCodeText, hasComments, listOf, parseExitCode, parseWholeNumber, prune, withExpect } from "./model";
 
 test("lists_are_one_item_per_line", () => {
   expect(listOf(" a \n\n b\r\n")).toEqual(["a", "b"]);
@@ -18,9 +18,9 @@ test("exit_codes_and_seconds", () => {
   expect(parseExitCode("zero")).toBeNull();
   expect(exitCodeText([0, 2])).toBe("0, 2");
   expect(exitCodeText(3)).toBe("3");
-  expect(parseSeconds("60")).toBe(60);
-  expect(parseSeconds("1.5")).toBeNull();
-  expect(parseSeconds("")).toBeUndefined();
+  expect(parseWholeNumber("60")).toBe(60);
+  expect(parseWholeNumber("1.5")).toBeNull();
+  expect(parseWholeNumber("")).toBeUndefined();
 });
 
 test("empty_fields_are_left_out", () => {

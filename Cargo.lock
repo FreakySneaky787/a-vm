@@ -174,7 +174,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "avm-cli"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "avm-guest",
@@ -182,6 +182,7 @@ dependencies = [
  "avm-mcp",
  "avm-qemu",
  "avm-storage",
+ "avm-test-spec",
  "avmd",
  "clap",
  "serde_json",
@@ -189,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "avm-console"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-ipc",
  "avm-qemu",
@@ -199,15 +200,18 @@ dependencies = [
 
 [[package]]
 name = "avm-controller"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "avm-guest",
+ "avm-picture",
  "avm-qemu",
  "avm-storage",
  "avm-test-engine",
  "avm-test-spec",
  "avm-vm",
+ "getrandom 0.4.4",
+ "png",
  "serde",
  "serde_json",
  "sha2",
@@ -215,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "avm-desktop"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "avm-guest",
@@ -233,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "avm-domain"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "libc",
  "serde",
@@ -243,15 +247,16 @@ dependencies = [
 
 [[package]]
 name = "avm-guest"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
+ "avm-domain",
  "avm-qemu",
  "serde_json",
 ]
 
 [[package]]
 name = "avm-ipc"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "getrandom 0.4.4",
@@ -263,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "avm-mcp"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "avm-ipc",
@@ -273,8 +278,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "avm-picture"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "avm-domain",
+ "png",
+]
+
+[[package]]
 name = "avm-qemu"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "serde",
@@ -286,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "avm-storage"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "rusqlite",
@@ -295,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "avm-test-engine"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
  "avm-test-spec",
@@ -305,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "avm-test-spec"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "jsonschema",
  "regex",
@@ -317,16 +330,17 @@ dependencies = [
 
 [[package]]
 name = "avm-vm"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-domain",
+ "avm-ipc",
  "avm-qemu",
  "serde_json",
 ]
 
 [[package]]
 name = "avmd"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "avm-console",
  "avm-controller",
@@ -338,6 +352,7 @@ dependencies = [
  "avm-storage",
  "avm-vm",
  "clap",
+ "png",
  "serde",
  "serde_json",
 ]

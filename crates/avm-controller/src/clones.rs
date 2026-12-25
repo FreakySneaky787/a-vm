@@ -22,7 +22,7 @@ use crate::storage::file_bytes;
 use crate::{Actor, vm_target};
 use crate::{Caller, Controller, ControllerError, Result, VmDetail, refuse_invalid, remove_file};
 
-const COPYING: &str = "it is being copied";
+pub(crate) const COPYING: &str = "it is being copied";
 
 /// What a clone is made from.
 struct Source {
@@ -47,6 +47,9 @@ impl Controller {
     ) -> Result<VmDetail> {
         let mut target = None;
         let result = self.copy_vm(req, progress, &mut target);
+        if let Ok((vm, _)) = &result {
+            Self::note_maker(&self.store(), client, &vm.id);
+        }
         let detail = result.as_ref().ok().map(|(_, detail)| detail.clone());
         self.audit_result(
             client,
@@ -81,9 +84,9 @@ impl Controller {
                 _busy: busy,
             }
         };
-        self.check_room(&source.disk.path)?;
         let (clone, _busy) = {
             let mut store = self.store();
+            self.check_room(&store, &source.disk.path)?;
             // A half clone whose files could not be removed before.
             self.sweep_clones(&mut store)?;
             let clone = store.begin_clone(&req.name)?;
@@ -115,12 +118,12 @@ impl Controller {
 
     /// The copy needs at most what the source's file takes (which includes
     /// the snapshots that are not copied), and leaves `min_free_disk`.
-    fn check_room(&self, disk: &Path) -> Result<()> {
+    pub(crate) fn check_room(&self, store: &Store, disk: &Path) -> Result<()> {
         let failed = |e: std::io::Error| {
             ControllerError::Failed(format!("cannot check the disk space: {e}"))
         };
         let need = file_bytes(&std::fs::metadata(disk).map_err(failed)?);
-        let keep = self.ceilings()?.min_free_disk;
+        let keep = Self::ceilings_in(store)?.min_free_disk;
         let free = host_resources::free_disk_bytes(self.layout.root()).map_err(failed)?;
         if need.saturating_add(keep) > free {
             return Err(ControllerError::InvalidState(format!(
@@ -253,7 +256,7 @@ impl Controller {
     }
 }
 
-fn with_pub(key: &Path) -> PathBuf {
+pub(crate) fn with_pub(key: &Path) -> PathBuf {
     let mut name = key.as_os_str().to_owned();
     name.push(".pub");
     name.into()

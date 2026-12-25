@@ -12,7 +12,7 @@
 .toolbar { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-4); margin: 0; }
 .facts dt { color: var(--color-muted); }
-.facts dd { margin: 0; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
 .issue { color: var(--color-failure-text); white-space: pre-wrap; }
 button.danger { color: var(--color-failure-text); border-color: var(--color-failure-text); }
 .dialog-overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); }

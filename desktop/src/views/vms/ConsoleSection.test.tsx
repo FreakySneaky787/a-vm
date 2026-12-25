@@ -49,6 +49,21 @@ test("the_embedded_console_asks_for_the_window_s_origin_and_reconnects_with_a_ne
   expect(frame()).toBeNull();
 });
 
+test("an_agent_s_use_of_the_screen_is_named_while_the_vm_runs", () => {
+  tauri.answer({});
+  const at = new Date(2026, 11, 24, 12, 53).getTime();
+  const used = (state: string, by?: string) => ({ ...vm(state), screen_used: by ? { by, at_ms: at } : undefined });
+  const { rerender } = render(<ConsoleSection vm={used("running", "claude-code 2.1")} />);
+  const line = screen.getByTestId("screen-used").textContent;
+  expect(line).toContain("claude-code 2.1");
+  expect(line).toContain("2026-12-24 12:53");
+  // Nobody did, or an older avmd that does not say.
+  rerender(<ConsoleSection vm={used("running")} />);
+  expect(screen.queryByTestId("screen-used")).toBeNull();
+  rerender(<ConsoleSection vm={used("stopped", "claude-code 2.1")} />);
+  expect(screen.queryByTestId("screen-used")).toBeNull();
+});
+
 test("own_window_opens_a_session_without_embed_origin", async () => {
   tauri.answer({ "console.open": session(1), open_console_window: null });
   render(<ConsoleSection vm={vm("running")} />);

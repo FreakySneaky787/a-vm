@@ -147,6 +147,8 @@ pub struct Ceilings {
     pub min_free_disk: u64,
     /// Artifacts one run may download, in bytes.
     pub max_artifact_bytes: u64,
+    /// Ended runs that are kept; 0 keeps all.
+    pub keep_runs: u32,
 }
 
 /// One setting: its key, what it means and whether it is a size.
@@ -185,6 +187,12 @@ pub const SETTINGS: &[SettingInfo] = &[
         description: "artifacts one test run may download",
         bytes: true,
     },
+    SettingInfo {
+        key: "keep_runs",
+        description: "ended test runs to keep; after each run, older ones are deleted with \
+                      their logs and artifacts, except those whose VM was kept (0: keep all)",
+        bytes: false,
+    },
 ];
 
 const MIB: u64 = 1 << 20;
@@ -200,6 +208,7 @@ impl Ceilings {
             max_guest_ram: (ram / 2).max(512 * MIB),
             min_free_disk: 10 * GIB,
             max_artifact_bytes: GIB,
+            keep_runs: 0,
         }
     }
 
@@ -211,6 +220,7 @@ impl Ceilings {
             "max_guest_ram" => self.max_guest_ram.into(),
             "min_free_disk" => self.min_free_disk.into(),
             "max_artifact_bytes" => self.max_artifact_bytes.into(),
+            "keep_runs" => self.keep_runs.into(),
             _ => return None,
         })
     }
@@ -243,6 +253,7 @@ impl Ceilings {
             "max_guest_ram" => self.max_guest_ram = size(256 * MIB)?,
             "min_free_disk" => self.min_free_disk = size(0)?,
             "max_artifact_bytes" => self.max_artifact_bytes = size(MIB)?,
+            "keep_runs" => self.keep_runs = small(0, 1_000_000)?,
             _ => {
                 let keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
                 return Err(format!(
@@ -268,6 +279,10 @@ mod tests {
         for s in SETTINGS {
             assert!(c.get(s.key).is_some(), "{}", s.key);
         }
+        // Nothing is deleted unless the user asks for it.
+        assert_eq!(c.keep_runs, 0);
+        c.set("keep_runs", &50.into()).unwrap();
+        assert_eq!(c.get("keep_runs"), Some(50.into()));
         c.set("max_concurrent_runs", &1.into()).unwrap();
         c.set("max_guest_ram", &(4 * GIB).into()).unwrap();
         assert_eq!((c.max_concurrent_runs, c.max_guest_ram), (1, 4 * GIB));

@@ -16,10 +16,17 @@ struct FakeState {
     status: String,
     calls: Vec<&'static str>,
     keys: Vec<String>,
+    /// What the mouse and the keyboard did, by [`InputEvent`]'s fields.
+    input: Vec<String>,
+    /// The machine refuses this key.
+    bad_key: Option<String>,
     /// What a screenshot shows.
     screen: Vec<u8>,
     /// How many screenshots were taken.
     shots: u32,
+    /// Waiting for an event takes this long when there is none, as on the
+    /// socket of a real machine.
+    quiet_for: Option<Duration>,
     /// Like a boot loader, this key opens an editor: the screen changes.
     editor_key: Option<String>,
 }
@@ -39,9 +46,12 @@ impl Machine for FakeMachine {
         Some(4242)
     }
     fn next_event(&mut self, timeout: Duration) -> Option<MachineEvent> {
-        let event = self.state().events.pop_front();
+        let (event, quiet) = {
+            let mut s = self.state();
+            (s.events.pop_front(), s.quiet_for)
+        };
         if event.is_none() {
-            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            std::thread::sleep(quiet.unwrap_or(timeout.min(Duration::from_millis(5))));
         }
         event
     }
@@ -72,6 +82,22 @@ impl Machine for FakeMachine {
         s.keys.push(qcode.to_owned());
         Ok(())
     }
+    fn input(&mut self, events: &[InputEvent]) -> Result<(), String> {
+        let mut s = self.state();
+        for e in events {
+            let text = match e {
+                InputEvent::Key { qcode, .. } if s.bad_key.as_ref() == Some(qcode) => {
+                    return Err("no such key".into());
+                }
+                InputEvent::Key { qcode, down } => format!("{qcode} {down}"),
+                InputEvent::Button { button, down } => format!("{button} {down}"),
+                InputEvent::Pointer { x, y } => format!("{x},{y}"),
+                InputEvent::Pause(_) => panic!("the supervisor makes the pauses"),
+            };
+            s.input.push(text);
+        }
+        Ok(())
+    }
     fn screendump(&mut self, path: &std::path::Path) -> Result<(), String> {
         let screen = {
             let mut s = self.state();
@@ -86,6 +112,12 @@ impl Machine for FakeMachine {
     fn kill(&mut self) -> Result<String, String> {
         let mut s = self.state();
         s.calls.push("kill");
+        s.exited = Some("killed".into());
+        Ok("killed".into())
+    }
+    fn cut_power(&mut self) -> Result<String, String> {
+        let mut s = self.state();
+        s.calls.push("cut");
         s.exited = Some("killed".into());
         Ok("killed".into())
     }
@@ -155,6 +187,7 @@ fn request() -> LaunchRequest {
         ssh_forward_port: None,
         qga_socket: None,
         restrict_network: false,
+        test_port: None,
         setup_volume: None,
         boot_keys: false,
         boot_menu_enter: false,
@@ -430,6 +463,19 @@ fn in_place_reset_keeps_the_machine() {
 }
 
 #[test]
+fn cut_power_ends_the_machine_without_a_word() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    assert_eq!(h.send(Command::CutPower), Ok(VmState::Stopped));
+    assert_eq!(h.machine().lock().unwrap().calls, ["cut"]);
+    let updates = h.join();
+    let last = updates.last().unwrap();
+    // Asked for, so it is no crash.
+    assert_eq!(last.state, VmState::Stopped);
+    assert_eq!(last.reason.as_deref(), Some("its power was cut"));
+}
+
+#[test]
 fn unrequested_stop_is_reported_as_paused_with_the_reason() {
     let (h, started) = launch(FakeBackend::default());
     started.unwrap();
@@ -689,6 +735,152 @@ fn send_key_and_screendump_commands_reach_the_machine() {
     assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
     h.join();
     let _ = std::fs::remove_dir_all(run_dir);
+}
+
+fn key(qcode: &str, down: bool) -> InputEvent {
+    InputEvent::Key {
+        qcode: qcode.into(),
+        down,
+    }
+}
+
+fn button(down: bool) -> InputEvent {
+    InputEvent::Button {
+        button: "left",
+        down,
+    }
+}
+
+#[test]
+fn input_reaches_the_machine_in_order_and_with_its_pauses() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    let before = Instant::now();
+    let events = vec![
+        InputEvent::Pointer { x: 5, y: 32767 },
+        InputEvent::Pause(Duration::from_millis(120)),
+        key("ctrl", true),
+        button(true),
+        InputEvent::Pause(Duration::from_millis(120)),
+        button(false),
+        key("ctrl", false),
+    ];
+    assert_eq!(
+        h.send(|reply| Command::Input { events, reply }),
+        Ok(VmState::Running)
+    );
+    assert!(before.elapsed() >= Duration::from_millis(240));
+    assert_eq!(
+        h.machine().lock().unwrap().input,
+        [
+            "5,32767",
+            "ctrl true",
+            "left true",
+            "left false",
+            "ctrl false"
+        ]
+    );
+    assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
+    h.join();
+}
+
+#[test]
+fn one_input_after_another_does_not_wait_for_events() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    h.machine().lock().unwrap().quiet_for = Some(Duration::from_millis(200));
+    let tap = || {
+        h.send(|reply| Command::Input {
+            events: vec![key("a", true), key("a", false)],
+            reply,
+        })
+    };
+    tap().unwrap();
+    let before = Instant::now();
+    for _ in 0..10 {
+        tap().unwrap();
+    }
+    // Two seconds with a wait after each.
+    let took = before.elapsed();
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+    assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
+    h.join();
+}
+
+#[test]
+fn a_machine_that_ends_is_noticed_during_a_long_input() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    h.machine().lock().unwrap().exited = Some("exit code 1".into());
+    let before = Instant::now();
+    loop {
+        let (reply, answer) = channel();
+        let events = vec![key("a", true), InputEvent::Pause(Duration::from_millis(50))];
+        // The supervisor has ended when nobody takes or answers it.
+        if h.commands.send(Command::Input { events, reply }).is_err()
+            || !matches!(answer.recv(), Ok(Ok(_)))
+        {
+            break;
+        }
+        assert!(before.elapsed() < Duration::from_secs(5), "never noticed");
+    }
+    h.join();
+}
+
+#[test]
+fn a_power_off_behind_other_events_is_no_crash() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    {
+        // As after a second of inputs: the machine is gone already, and what
+        // it said last is still to be read.
+        let machine = h.machine();
+        let mut m = machine.lock().unwrap();
+        m.events.push_back(MachineEvent::Other("RTC_CHANGE".into()));
+        m.events
+            .push_back(MachineEvent::Other("VSERPORT_CHANGE".into()));
+        m.events.push_back(MachineEvent::Shutdown {
+            guest: true,
+            reboot: false,
+            reason: "guest-shutdown".into(),
+        });
+        m.exited = Some("exit code 0".into());
+    }
+    let updates = Arc::clone(&h.updates);
+    h.join();
+    let last = updates.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.state, VmState::Stopped, "{last:?}");
+}
+
+#[test]
+fn nothing_stays_pressed_when_the_input_fails() {
+    let (h, started) = launch(FakeBackend::default());
+    started.unwrap();
+    h.machine().lock().unwrap().bad_key = Some("x".into());
+    let events = vec![
+        key("shift", true),
+        button(true),
+        InputEvent::Pause(Duration::from_millis(1)),
+        key("x", true),
+        InputEvent::Pause(Duration::from_millis(1)),
+        key("y", true),
+    ];
+    let e = h
+        .send(|reply| Command::Input { events, reply })
+        .unwrap_err();
+    assert!(e.contains("no such key"), "{e}");
+    assert_eq!(
+        h.machine().lock().unwrap().input,
+        ["shift true", "left true", "left false", "shift false"]
+    );
+    // So long a list would keep the supervisor from everything else.
+    let events = vec![InputEvent::Pause(MAX_INPUT_TIME + Duration::from_millis(1))];
+    let e = h
+        .send(|reply| Command::Input { events, reply })
+        .unwrap_err();
+    assert!(e.contains("too long"), "{e}");
+    assert_eq!(h.send(Command::ForceStop), Ok(VmState::Stopped));
+    h.join();
 }
 
 /// A VM that ends while someone asks for its boots has not rebooted.

@@ -91,6 +91,11 @@ fn check_transfers(avmd: &TestAvmd, cli: &mut Client, target: &str, firmware: &s
     };
     let r = run(cli, &suite(""));
     assert_eq!(r["state"], "passed", "{r:#}");
+    // What was sent is known, for the suite's history (ADR-0040).
+    let report = std::fs::read_to_string(r["report"].as_str().unwrap()).unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let sent = &report["targets"][0]["environment"]["project_sha256"];
+    assert_eq!(sent.as_str().map(str::len), Some(64), "{report:#}");
     let got = std::fs::read(target_artifacts(&r).join("0-out/it's ü/big.bin")).unwrap();
     assert!(got == big, "the file came back changed");
     for action in ["guest.upload", "guest.download"] {

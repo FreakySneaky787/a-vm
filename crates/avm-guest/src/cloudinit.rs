@@ -13,6 +13,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::encoding::base64_encode;
+use crate::testnet::TestNetwork;
 
 /// The pinned QEMU Guest Agent package for Debian 13 amd64
 /// (`poc/qemu-guest-agent-debian.json`), as
@@ -48,10 +49,15 @@ fn console_script() -> String {
 
 /// A `write_files` entry for a fixed build script.
 fn build_script_file(name: &str, script: &str) -> String {
+    guest_file(&format!("{BUILD_SCRIPT_DIR}/{name}"), "0700", script)
+}
+
+/// A `write_files` entry.
+fn guest_file(path: &str, permissions: &str, content: &str) -> String {
     format!(
-        "  - path: {BUILD_SCRIPT_DIR}/{name}\n    permissions: '0700'\n    \
+        "  - path: {path}\n    permissions: '{permissions}'\n    \
          encoding: b64\n    content: {}\n",
-        base64_encode(script.as_bytes())
+        base64_encode(content.as_bytes())
     )
 }
 
@@ -92,6 +98,8 @@ pub struct NoCloudSeed {
     /// print [`sealed_marker`] of the ready marker to the serial port, and
     /// power off.
     pub seal: Option<Seal>,
+    /// The private network of a test with several VMs (ADR-0041).
+    pub test_network: Option<TestNetwork>,
 }
 
 /// How a template build installs the QEMU Guest Agent. The guest prints
@@ -329,6 +337,11 @@ impl NoCloudSeed {
         self.start_services
             .iter()
             .try_for_each(|s| check_service(s))?;
+        if let Some(network) = &self.test_network {
+            network
+                .validate()
+                .map_err(|e| invalid("test network", &e))?;
+        }
         if let Some(seal) = &self.seal {
             seal.require_executables
                 .iter()
@@ -367,8 +380,16 @@ impl NoCloudSeed {
         }
         // Fixed scripts; the agent script's arguments below are validated
         // words. Only a template build (sealed) changes the boot loader.
-        if self.agent.is_some() || self.seal.is_some() {
+        if self.test_network.is_some() {
+            // Where the image has cloud-init write /etc/hosts at every boot.
+            out.push_str("manage_etc_hosts: false\n");
+        }
+        if self.agent.is_some() || self.seal.is_some() || self.test_network.is_some() {
             out.push_str("write_files:\n");
+            if let Some(network) = &self.test_network {
+                let hosts = network.linux_hosts_file(&self.hostname);
+                out.push_str(&guest_file("/etc/hosts", "0644", &hosts));
+            }
             if self.agent.is_some() {
                 out.push_str(&build_script_file("agent.sh", &agent_script()));
             }
@@ -426,7 +447,8 @@ impl NoCloudSeed {
 /// Volume label cloud-init's NoCloud datasource looks for.
 pub const SEED_LABEL: &str = "cidata";
 
-/// Validates `seed` and writes `meta-data` and `user-data` into `dir`.
+/// Validates `seed` and writes `meta-data`, `user-data` and, for a test
+/// network, `network-config` into `dir`.
 ///
 /// The directory itself can be the seed medium (QEMU `vvfat`, labelled
 /// [`SEED_LABEL`]). Every file in it becomes visible to the guest, so it
@@ -438,6 +460,10 @@ pub fn write_seed_files(seed: &NoCloudSeed, dir: &Path) -> Result<(), SeedError>
         .map_err(|e| SeedError::Io(e.to_string()))?;
     std::fs::write(dir.join("user-data"), seed.user_data())
         .map_err(|e| SeedError::Io(e.to_string()))?;
+    if let Some(network) = &seed.test_network {
+        std::fs::write(dir.join("network-config"), network.cloud_init_config())
+            .map_err(|e| SeedError::Io(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -459,6 +485,7 @@ mod tests {
             agent: None,
             start_services: vec![],
             seal: None,
+            test_network: None,
         }
     }
 
@@ -772,5 +799,64 @@ mod tests {
             });
             assert!(s.validate().is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod test_network_tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn a_guest_on_a_test_network_gets_its_addresses_and_names() {
+        let mut seed = NoCloudSeed {
+            instance_id: "avm-1".into(),
+            hostname: "run-1-db".into(),
+            ready_marker: "avm-ready-1".into(),
+            ssh: None,
+            agent: None,
+            start_services: vec![],
+            seal: None,
+            test_network: None,
+        };
+        let dir = std::env::temp_dir().join(format!("avm-seed-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_seed_files(&seed, &dir).unwrap();
+        // Without one, cloud-init keeps its own ways.
+        assert!(!dir.join("network-config").exists());
+        assert!(!seed.user_data().contains("hosts"));
+
+        seed.test_network = Some(TestNetwork {
+            outside_mac: "52:54:00:12:34:56".into(),
+            mac: "52:54:00:d5:4d:0a".into(),
+            address: Ipv4Addr::new(10, 1, 2, 10),
+            network: Ipv4Addr::new(10, 1, 2, 0),
+            prefix_len: 24,
+            hosts: vec![(Ipv4Addr::new(10, 1, 2, 10), "target".into())],
+        });
+        write_seed_files(&seed, &dir).unwrap();
+        let network = std::fs::read_to_string(dir.join("network-config")).unwrap();
+        assert!(network.contains("addresses: [10.1.2.10/24]"), "{network}");
+        let user = seed.user_data();
+        // Debian's images write the file anew at every boot otherwise.
+        assert!(user.contains("manage_etc_hosts: false\n"), "{user}");
+        let hosts = base64_encode(
+            seed.test_network
+                .as_ref()
+                .unwrap()
+                .linux_hosts_file("run-1-db")
+                .as_bytes(),
+        );
+        assert!(
+            user.contains(&format!(
+                "write_files:\n  - path: /etc/hosts\n    permissions: '0644'\n    \
+                 encoding: b64\n    content: {hosts}\n"
+            )),
+            "{user}"
+        );
+        seed.test_network.as_mut().unwrap().hosts[0].1 = "a b".into();
+        assert!(write_seed_files(&seed, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

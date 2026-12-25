@@ -17,6 +17,7 @@ use avm_test_spec::{Family, MAX_DOCUMENT_BYTES, SpecIssue, Suite};
 use serde::{Deserialize, Serialize};
 
 use crate::Caller;
+use crate::excerpts::Excerpts;
 use crate::{Controller, ControllerError, Result};
 
 /// `test.validate`: a suite file, or the document itself.
@@ -74,7 +75,13 @@ pub struct SuiteCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_dir: Option<PathBuf>,
     pub targets: Vec<TargetCheck>,
+    /// The suite's helpers (ADR-0041), resolved like targets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<TargetCheck>,
     pub issues: Vec<SpecIssue>,
+    /// What is probably not meant as it is written; the suite runs anyway.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<SpecIssue>,
 }
 
 /// The suite with only the targets named in `only` (all if it is empty),
@@ -103,18 +110,24 @@ fn select_targets(mut suite: Suite, only: &[String]) -> Result<Suite> {
 /// suite's targets name. The targets keep their names. A name the suite
 /// does not use is an error: it is a typo, or the wrong suite.
 fn use_templates(mut suite: Suite, templates: &BTreeMap<String, String>) -> Result<Suite> {
-    if let Some(unused) = templates
-        .keys()
-        .find(|n| suite.targets.iter().all(|t| t.template != **n))
-    {
+    let used = |name: &String| {
+        suite.targets.iter().any(|t| t.template == *name)
+            || suite.helpers.iter().any(|h| h.template == *name)
+    };
+    if let Some(unused) = templates.keys().find(|n| !used(n)) {
         return Err(ControllerError::invalid(format!(
-            "no target of the suite uses template {unused:?}, so nothing can take its place"
+            "nothing in the suite uses template {unused:?}, so nothing can take its place"
         )));
     }
     for t in &mut suite.targets {
         if let Some(template) = templates.get(&t.template) {
             t.name = Some(t.name().to_owned());
             t.template.clone_from(template);
+        }
+    }
+    for h in &mut suite.helpers {
+        if let Some(template) = templates.get(&h.template) {
+            h.template.clone_from(template);
         }
     }
     Ok(suite)
@@ -127,7 +140,7 @@ fn refuse_on_live_iso(suite: &Suite, target: &str, template: &str, login: bool) 
     let why = |what: String| {
         format!(
             "target {target:?} is ISO template {template:?} without a login: it runs serial, \
-             screenshot and keys steps only ({what})"
+             screenshot, keys, shows and input steps only ({what})"
         )
     };
     let mut out = Vec::new();
@@ -182,8 +195,26 @@ fn refuse_boot(suite: &Suite, what: &str) -> Vec<SpecIssue> {
         .collect()
 }
 
+/// `power` steps where a VM must not or cannot lose its power. `network`
+/// steps need helpers, which are refused there already.
+fn refuse_power(suite: &Suite, why: &str) -> Vec<SpecIssue> {
+    let mut out = Vec::new();
+    for (list, steps) in [("setup", &suite.setup), ("steps", &suite.steps)] {
+        for (i, step) in steps.iter().enumerate() {
+            if step.power.is_some() {
+                out.push(SpecIssue::new(format!("{list}[{i}].power"), why));
+            }
+        }
+    }
+    out
+}
+
+/// Why ISO templates and helpers do not go together: A-VM cannot set up the
+/// network of a system that it does not log in to before it is ready.
+const NO_ISO_NETWORK: &str = "helpers need templates with a disk of their own";
+
 /// The guest family of a template that can run suites.
-fn template_family(t: &TemplateRecord) -> std::result::Result<Family, String> {
+pub(crate) fn template_family(t: &TemplateRecord) -> std::result::Result<Family, String> {
     if t.state != TemplateState::Ready {
         return Err(format!(
             "template {:?} is {}; only ready templates can run suites",
@@ -229,6 +260,17 @@ fn read_suite_file(file: &Path) -> Result<String> {
         .unwrap_or(text))
 }
 
+const NO_SUITE_DIR: &str =
+    "a relative path needs the suite's directory (validate the file, or pass base_dir)";
+
+/// A suite that was checked, for a run.
+pub(crate) struct CheckedSuite {
+    pub(crate) check: SuiteCheck,
+    /// `None` if the document does not parse.
+    pub(crate) suite: Option<Suite>,
+    pub(crate) excerpts: Excerpts,
+}
+
 /// The project directory of `suite`, or the issue that stops it.
 fn project_dir(
     suite: &Suite,
@@ -247,10 +289,7 @@ fn project_dir(
             .filter(|c| !matches!(c, std::path::Component::CurDir))
             .collect()
     } else {
-        return Err(SpecIssue::new(
-            "project.path",
-            "a relative path needs the suite's directory (validate the file, or pass base_dir)",
-        ));
+        return Err(SpecIssue::new("project.path", NO_SUITE_DIR));
     };
     match std::fs::metadata(&dir) {
         Ok(m) if m.is_dir() => Ok(Some(dir)),
@@ -313,11 +352,11 @@ impl Controller {
     pub fn validate_suite(&self, caller: &Caller, req: &ValidateSuite) -> Result<SuiteCheck> {
         Ok(self
             .check_suite_on(caller, req, None, &[], &BTreeMap::new())?
-            .0)
+            .check)
     }
 
     /// [`Controller::validate_suite`], plus the parsed suite once the
-    /// document parsed. With `vm`, every target runs on that existing VM
+    /// document parsed, and the excerpts of the screen that it names. With `vm`, every target runs on that existing VM
     /// (persistent mode), so its guest family counts instead of a template.
     /// With `only` (target names), the suite is checked and returned with
     /// just those targets (`test run --target`, ADR-0030); an unknown name
@@ -329,7 +368,7 @@ impl Controller {
         vm: Option<Family>,
         only: &[String],
         templates: &BTreeMap<String, String>,
-    ) -> Result<(SuiteCheck, Option<Suite>)> {
+    ) -> Result<CheckedSuite> {
         let (yaml, base) = match (&req.file, &req.yaml) {
             (Some(file), None) => {
                 if req.base_dir.is_some() {
@@ -379,15 +418,32 @@ impl Controller {
                     spec_hash: None,
                     project_dir: None,
                     targets: Vec::new(),
+                    helpers: Vec::new(),
                     issues: vec![issue],
+                    notes: Vec::new(),
                 };
-                return Ok((check, None));
+                return Ok(CheckedSuite {
+                    check,
+                    suite: None,
+                    excerpts: Excerpts::default(),
+                });
             }
         };
         let mut issues = avm_test_spec::check(&suite);
         let mut targets = Vec::new();
+        let mut helpers = Vec::new();
         if vm.is_some() {
             issues.extend(refuse_boot(&suite, "this run uses an existing VM"));
+            issues.extend(refuse_power(
+                &suite,
+                "a test does not cut the power of a VM of yours; it needs new VMs",
+            ));
+            if !suite.helpers.is_empty() {
+                issues.push(SpecIssue::new(
+                    "helpers",
+                    "a run on an existing VM has no helpers: they need new VMs",
+                ));
+            }
         }
         {
             let store = self.store();
@@ -413,6 +469,25 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|l| l.login_user.is_some());
                     issues.extend(refuse_on_live_iso(&suite, t.name(), &r.name, login));
+                    issues.extend(refuse_power(
+                        &suite,
+                        &format!(
+                            "target {:?} is ISO template {:?}: a live system keeps nothing that a \
+                             power failure could damage",
+                            t.name(),
+                            r.name
+                        ),
+                    ));
+                    if !suite.helpers.is_empty() {
+                        issues.push(SpecIssue::new(
+                            "helpers",
+                            format!(
+                                "target {:?} is ISO template {:?}; {NO_ISO_NETWORK}",
+                                t.name(),
+                                r.name
+                            ),
+                        ));
+                    }
                 } else if let Ok(r) = &found {
                     let what = format!("template {:?} has a disk of its own", r.name);
                     issues.extend(refuse_boot(&suite, &what));
@@ -429,6 +504,29 @@ impl Controller {
                 };
                 resolved.insert(t.template.clone(), family);
                 targets.push(check);
+            }
+            for (i, h) in suite.helpers.iter().enumerate() {
+                let found = Self::find_template(&store, &h.template);
+                if let Ok(r) = &found
+                    && r.config.live_iso.is_some()
+                {
+                    issues.push(SpecIssue::new(
+                        format!("helpers[{i}].template"),
+                        format!("{:?} is an ISO template; {NO_ISO_NETWORK}", r.name),
+                    ));
+                }
+                let family = match &found {
+                    Ok(r) => template_family(r),
+                    Err(e) => Err(e.to_string()),
+                };
+                helpers.push(TargetCheck {
+                    name: h.name.clone(),
+                    template: h.template.clone(),
+                    template_id: found.ok().map(|r| r.id),
+                    family: family.as_ref().ok().copied(),
+                });
+                // On an existing VM the targets' templates do not count.
+                resolved.entry(h.template.clone()).or_insert(family);
             }
             issues.extend(avm_test_spec::check_targets(&suite, |template| {
                 resolved[template].clone()
@@ -448,14 +546,33 @@ impl Controller {
                 None
             }
         };
+        let pictures = suite.pictures();
+        let (excerpts, wrong) = self.read_excerpts(
+            caller,
+            base.as_deref(),
+            NO_SUITE_DIR,
+            // An empty one is a finding already.
+            (pictures.iter().map(|(_, file)| *file)).filter(|file| !file.is_empty()),
+        );
+        for (field, file) in &pictures {
+            if let Some(e) = wrong.get(file) {
+                issues.push(SpecIssue::new(field, e.to_string()));
+            }
+        }
         let check = SuiteCheck {
             valid: issues.is_empty(),
             name: Some(suite.name.clone()),
             spec_hash: Some(spec_hash),
             project_dir,
             targets,
+            helpers,
             issues,
+            notes: avm_test_spec::notes(&suite),
         };
-        Ok((check, Some(suite)))
+        Ok(CheckedSuite {
+            check,
+            suite: Some(suite),
+            excerpts,
+        })
     }
 }

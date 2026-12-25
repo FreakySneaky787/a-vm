@@ -208,6 +208,7 @@ pub fn run() {
             avmd_cancel_stream,
             crate::console::open_console_window,
             crate::folders::open_run_folder,
+            crate::folders::open_run_report,
             crate::older::replace_older_avmd,
             crate::updates::check_for_update,
             crate::updates::open_release_page,

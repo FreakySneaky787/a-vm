@@ -126,6 +126,13 @@ try {
     $hostKey = (Get-Content (Join-Path $sshDir 'ssh_host_ed25519_key.pub') -Raw).Trim()
     Send-Com1 "avm-hostkey $hostKey"
 
+    # The answer file asks for one automatic login, for this script. Windows
+    # does one more, which every VM from the template would find at its first
+    # start: a desktop opens only when somebody logs in.
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $winlogon -Name AutoAdminLogon -Value '0'
+    Remove-ItemProperty -Path $winlogon -Name AutoLogonCount, DefaultPassword -ErrorAction SilentlyContinue
+
     Remove-Item -Force -ErrorAction SilentlyContinue 'C:\Windows\Panther\unattend.xml', `
         'C:\Windows\Panther\Unattend\unattend.xml', 'C:\Windows\System32\Sysprep\unattend.xml'
 

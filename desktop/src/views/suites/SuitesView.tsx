@@ -6,7 +6,7 @@
 // form stays read-only until the user agrees when the text has any. Files
 // are only written where the user picked, and a file changed on disk since
 // it was opened is overwritten only after asking.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { pickFile, pickFolder } from "../../api/files";
 import type { SuiteCheck } from "../../api/runs";
 import { dirOf, pickSavePath, SuiteFileError, suites, type ProjectDetection, type SpecIssue, type Suite, type SuiteFile } from "../../api/suites";
@@ -15,9 +15,12 @@ import { message } from "../../api/useVmList";
 import { useToast } from "../../shell/toasts";
 import { missingTemplate, runnable, StartRunDialog } from "../runs/StartRunDialog";
 import { ConfirmDialog } from "../vms/ConfirmDialog";
+import { relativeTo } from "./cut";
+import { CutDialog } from "./CutDialog";
 import { locate } from "./locate";
 import { FromProjectDialog } from "./FromProjectDialog";
 import { applyDetection, hasComments, NEW_SUITE, projectPathFor, type ApplyMode } from "./model";
+import { PictureToolsContext, type PictureTools } from "./pictures";
 import { SuiteForm } from "./SuiteForm";
 import { suiteTexts as t } from "./texts";
 import { YamlEditor, type Jump, type Mark } from "./YamlEditor";
@@ -38,6 +41,7 @@ export function SuitesView({
   onOpenRun,
   shown = true,
   toOpen = null,
+  olderAvmd = false,
 }: {
   onOpenRun: (run: string) => void;
   /** Whether the view is on screen. The shell keeps it mounted while
@@ -45,6 +49,8 @@ export function SuitesView({
    * fetched anew, because they may have changed meanwhile. */
   shown?: boolean;
   toOpen?: SuiteToOpen | null;
+  /** An avmd of an older A-VM still runs: it cannot cut pictures. */
+  olderAvmd?: boolean;
 }) {
   const toast = useToast();
   const [file, setFile] = useState<SuiteFile | null>(null);
@@ -118,22 +124,47 @@ export function SuitesView({
   }, [tab, text, loads]);
 
   // A form change: the model at once, the YAML once typing pauses.
+  const form = useRef<HTMLDivElement>(null);
+  // The model whose YAML is still to come.
+  const waiting = useRef<Suite | null>(null);
   const renderSeq = useRef(0);
   const renderTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const changeModel = (next: Suite) => {
-    setModel(next);
+  const renderNow = async (next: Suite) => {
     const mine = ++renderSeq.current;
     if (renderTimer.current) clearTimeout(renderTimer.current);
+    const r = await suites.render(next);
+    if (mine === renderSeq.current && r.yaml !== undefined) {
+      waiting.current = null;
+      fromForm.current = r.yaml;
+      setText(r.yaml);
+    }
+    return r;
+  };
+  const changeModel = (next: Suite) => {
+    setModel(next);
+    waiting.current = next;
+    renderSeq.current++;
+    if (renderTimer.current) clearTimeout(renderTimer.current);
     renderTimer.current = setTimeout(() => {
-      suites.render(next).then(
-        (r) => {
-          if (mine !== renderSeq.current || r.yaml === undefined) return;
-          fromForm.current = r.yaml;
-          setText(r.yaml);
-        },
-        (e: unknown) => mine === renderSeq.current && setError(message(e)),
-      );
+      renderNow(next).catch((e: unknown) => waiting.current === next && setError(message(e)));
     }, CHECK_DELAY_MS);
+  };
+  /** Takes over a field that waits for the cursor to leave it. */
+  const takeOver = () => {
+    const field = document.activeElement;
+    if (!(field instanceof HTMLElement) || !form.current?.contains(field)) return;
+    field.blur();
+    field.focus();
+  };
+  /** Goes on with the YAML of everything in the form, also of what was
+   * typed a moment ago. */
+  const withText = (then: (yaml: string) => void) => {
+    takeOver();
+    if (!waiting.current) return then(text);
+    renderNow(waiting.current).then(
+      (r) => (r.yaml === undefined ? setError(r.issues.map((i) => i.message).join("; ")) : then(r.yaml)),
+      (e: unknown) => setError(message(e)),
+    );
   };
   useEffect(
     () => () => {
@@ -144,6 +175,7 @@ export function SuitesView({
 
   const load = (f: SuiteFile | null, body: string) => {
     renderSeq.current++;
+    waiting.current = null;
     fromForm.current = null;
     setLoads((n) => n + 1);
     setFile(f);
@@ -154,7 +186,11 @@ export function SuitesView({
     setCheck(null);
   };
 
-  const unlessDirty = (then: () => void) => (dirty ? setPending({ kind: "discard", then }) : then());
+  const unlessDirty = (then: () => void) => {
+    takeOver();
+    if (dirty || waiting.current) setPending({ kind: "discard", then });
+    else then();
+  };
 
   // Like New suite: asks first when the open suite has unsaved changes.
   const openedText = useRef<SuiteToOpen | null>(null);
@@ -184,31 +220,32 @@ export function SuitesView({
     toast({ tone: "success", title: t.saved, description: f.path });
   };
 
-  const saveAs = useCallback(async () => {
-    const path = await pickSavePath(file?.path).catch((e: unknown) => {
-      setError(message(e));
-      return null;
+  const saveAs = () =>
+    withText(async (yaml) => {
+      const path = await pickSavePath(file?.path).catch((e: unknown) => {
+        setError(message(e));
+        return null;
+      });
+      if (!path) return;
+      suites.write(path, yaml).then(written, (e: unknown) => setError(message(e)));
     });
-    if (!path) return;
-    suites.write(path, text).then(written, (e: unknown) => setError(message(e)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, text]);
 
-  const save = useCallback(() => {
-    if (!file) return void saveAs();
-    suites.write(file.path, text, file.modified_ms).then(written, (e: unknown) => {
-      if (e instanceof SuiteFileError && e.kind === "changed") setPending({ kind: "overwrite" });
-      else setError(message(e));
+  const save = () => {
+    if (!file) return saveAs();
+    withText((yaml) => {
+      suites.write(file.path, yaml, file.modified_ms).then(written, (e: unknown) => {
+        if (e instanceof SuiteFileError && e.kind === "changed") setPending({ kind: "overwrite" });
+        else setError(message(e));
+      });
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, text, saveAs]);
+  };
 
   const overwrite = () => {
     if (!file) return;
     suites.write(file.path, text).then(written, (e: unknown) => setError(message(e)));
   };
 
-  const fromProject = async () => {
+  const fromProject = async (yaml: string) => {
     const dir = await pickFolder(baseDir).catch((e: unknown) => {
       setError(message(e));
       return null;
@@ -216,9 +253,9 @@ export function SuitesView({
     if (!dir) return;
     try {
       const detection = await suites.detect(dir);
-      const parsed = await suites.parse(text);
+      const parsed = await suites.parse(yaml);
       // The untouched New suite's sample step counts as no steps.
-      const fresh = text === NEW_SUITE;
+      const fresh = yaml === NEW_SUITE;
       const current = parsed.suite ?? null;
       setDetected({ detection, current: current && fresh ? { ...current, name: "", steps: [] } : current });
     } catch (e) {
@@ -234,11 +271,33 @@ export function SuitesView({
       (r) => {
         if (r.yaml === undefined) return setError(r.issues.map((i) => i.message).join("; "));
         renderSeq.current++;
+        waiting.current = null;
         fromForm.current = null;
         setText(r.yaml);
       },
       (e: unknown) => setError(message(e)),
     );
+  };
+  // What the form's fields for pictures ask for.
+  const [cutting, setCutting] = useState<{ one: boolean; value: string; done: (path: string | null) => void } | null>(null);
+  const pictureTools = useMemo<PictureTools>(
+    () => ({
+      choose: () =>
+        pickFile("picture", baseDir).then(
+          (path) => path && relativeTo(baseDir, path),
+          (e: unknown) => {
+            setError(message(e));
+            return null;
+          },
+        ),
+      cut: olderAvmd ? undefined : (field) => new Promise((done) => setCutting({ ...field, done })),
+    }),
+    [baseDir, olderAvmd],
+  );
+  const endCut = (path: string | null) => {
+    cutting?.done(path);
+    setCutting(null);
+    if (path) toast({ tone: "success", title: t.cut.savedAs(path) });
   };
   const marks: Mark[] = (check?.issues ?? []).map((i) => ({ ...locate(text, i), message: i.path ? `${i.path}: ${i.message}` : i.message }));
   const jumpTo = (i: SpecIssue) => {
@@ -246,6 +305,17 @@ export function SuitesView({
     setTab("yaml");
     setJump((j) => ({ ...p, seq: (j?.seq ?? 0) + 1 }));
   };
+  const listed = (found: SpecIssue[]) => (
+    <ul>
+      {found.map((i, n) => (
+        <li key={n}>
+          <button className="link mono" onClick={() => jumpTo(i)}>
+            {i.path ? `${i.path}: ${i.message}` : i.message}
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
   const onlyTemplates = check !== null && !check.valid && runnable(check) && missingTemplate(check).size < check.targets.length;
   const comments = hasComments(text);
 
@@ -268,12 +338,13 @@ export function SuitesView({
         <div className="toolbar">
           <button onClick={() => unlessDirty(() => load(null, NEW_SUITE))}>{t.newSuite}</button>
           <button onClick={() => void open()}>{t.open}</button>
-          <button onClick={() => void fromProject()}>{t.fromProject}</button>
-          <button onClick={save} disabled={!dirty && file !== null}>
+          <button onClick={() => withText((yaml) => void fromProject(yaml))}>{t.fromProject}</button>
+          {/* The last change in the form may not show yet. */}
+          <button onClick={save} disabled={!dirty && file !== null && tab !== "form"}>
             {t.save}
           </button>
-          <button onClick={() => void saveAs()}>{t.saveAs}</button>
-          <button className="primary" onClick={() => setRunning(true)}>
+          <button onClick={saveAs}>{t.saveAs}</button>
+          <button className="primary" onClick={() => withText(() => setRunning(true))}>
             {t.run}
           </button>
         </div>
@@ -292,7 +363,7 @@ export function SuitesView({
           <YamlEditor value={text} onChange={setText} marks={marks} jump={jump} label={t.yamlLabel} />
         </div>
         {tab === "form" && (
-          <div className="suite-main suite-form-scroll">
+          <div className="suite-main suite-form-scroll" ref={form}>
             {parseIssues.length > 0 && <p className="issue">{t.noParse}</p>}
             {model && comments && !unlocked && (
               <div className="suite-notice">
@@ -302,7 +373,9 @@ export function SuitesView({
             )}
             {model && (
               <fieldset disabled={comments && !unlocked} className="suite-unframed">
-                <SuiteForm suite={model} onChange={changeModel} templates={templateNames} />
+                <PictureToolsContext value={pictureTools}>
+                  <SuiteForm suite={model} onChange={changeModel} templates={templateNames} />
+                </PictureToolsContext>
               </fieldset>
             )}
           </div>
@@ -320,16 +393,13 @@ export function SuitesView({
             <>
               <p>{t.findings(check.issues.length)}</p>
               {onlyTemplates && <p className="muted">{t.missingTemplate}</p>}
-              <ul>
-                {check.issues.map((i, n) => (
-                  <li key={n}>
-                    <button className="link mono" onClick={() => jumpTo(i)}>
-                      {i.path ? `${i.path}: ` : ""}
-                      {i.message}
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              {listed(check.issues)}
+            </>
+          )}
+          {check?.notes && (
+            <>
+              <p className="muted">{t.notes}</p>
+              {listed(check.notes)}
             </>
           )}
         </aside>
@@ -367,6 +437,21 @@ export function SuitesView({
           replacesAll={detected.current === null}
           onApply={applyFromProject}
           onClose={() => setDetected(null)}
+        />
+      )}
+      {cutting && (
+        <CutDialog
+          suiteName={model?.name ?? ""}
+          baseDir={baseDir}
+          one={cutting.one}
+          value={cutting.value}
+          onSaveSuite={() => {
+            setError(null);
+            saveAs();
+          }}
+          saveError={error}
+          onDone={endCut}
+          onClose={() => endCut(null)}
         />
       )}
       {running && (

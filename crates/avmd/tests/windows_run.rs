@@ -265,3 +265,194 @@ steps:
         cli.call("test.delete_run", json!({"run": id})).unwrap();
     }
 }
+
+/// A program with a window (ADR-0043): the desktop opens, Notepad starts,
+/// text is typed and saved, and a command looks at the file. The program
+/// before Notepad ends at once, which leaves the desktop in front: Notepad
+/// must come before it, or the text goes nowhere.
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_WINDOWS_DATA_DIR with a Windows template, and the OpenSSH client"]
+fn a_suite_works_on_a_windows_desktop() {
+    let data = env_path("AVM_TEST_WINDOWS_DATA_DIR");
+    let avmd = TestAvmd::start_with_data("wrd", &env_path("AVM_TEST_QEMU_DIR"), &data);
+    let mut cli = avmd.client(ClientKind::Cli);
+    let yaml = format!(
+        r#"schema: 4
+name: notepad
+targets: [{{template: {t}, name: win}}]
+env: {{WORD: {{value: 'S3cret #1!', secret: true}}}}
+steps:
+  - {{name: prepare, script: "New-Item -ItemType Directory work | Out-Null; Set-Content work\\notes.txt '' -NoNewline; New-Item -ItemType Directory work\\out | Out-Null; Copy-Item C:\\Windows\\System32\\whoami.exe work\\out\\tool.exe"}}
+  - {{name: too early, open: [notepad.exe], continue_on_failure: true}}
+  - {{name: log in, login: desktop}}
+  - {{name: a built program, open: [out/tool.exe], cwd: work}}
+  - {{name: start, open: [notepad.exe, notes.txt], cwd: work}}
+  - name: write
+    when_still: true
+    input:
+      - type: "Hello from a test. "
+      - type: {{secret: WORD}}
+      - keys: [ctrl-s]
+  - {{name: look, screenshot: saved, when_still: true}}
+  - name: check
+    script: |
+      if ((Get-Content work\notes.txt -Raw) -cne "Hello from a test. $env:WORD") {{ exit 1 }}
+  - {{name: no such program, open: [nothing-here.exe], continue_on_failure: true}}
+"#,
+        t = template()
+    );
+    let started = Instant::now();
+    let r = run(&mut cli, json!({"yaml": yaml, "wait": true}));
+    eprintln!(
+        "windows-desktop-suite {{\"seconds\": {:.1}}}",
+        started.elapsed().as_secs_f64()
+    );
+    let steps = r["targets"][0]["steps"].as_array().unwrap();
+    for s in steps {
+        eprintln!("{} {} {}", s["name"], s["result"], s["seconds"]);
+    }
+    let dir = PathBuf::from(r["dir"].as_str().unwrap());
+    if let Some(keep) = std::env::var_os("AVM_TEST_KEEP_SCREENS") {
+        let keep = PathBuf::from(keep).join("notepad.html");
+        std::fs::copy(dir.join("report.html"), keep).unwrap();
+    }
+    // A template from before 2026-12-24 logs in by itself at the first
+    // start, so there a desktop may be open early.
+    let got: Vec<_> = results(&r)
+        .into_iter()
+        .filter(|(n, _)| n != "too early")
+        .collect();
+    let want = [
+        ("prepare", "pass"),
+        ("log in", "pass"),
+        ("a built program", "pass"),
+        ("start", "pass"),
+        ("write", "pass"),
+        ("look", "pass"),
+        ("check", "pass"),
+        ("no such program", "fail"),
+    ];
+    let want: Vec<_> = want
+        .iter()
+        .map(|(n, r)| ((*n).to_owned(), (*r).to_owned()))
+        .collect();
+    assert_eq!(got, want, "{r:#}");
+    if steps[1]["result"] == "fail" {
+        let why = steps[1]["message"].as_str().unwrap();
+        assert!(why.contains("`login: desktop`"), "{why}");
+    }
+    let html = std::fs::read_to_string(dir.join("report.html")).unwrap();
+    assert!(html.contains("screenshot-saved.png"));
+    assert!(html.matches("src=\"data:image/png;base64,").count() >= 2);
+    assert!(!html.contains("S3cret"));
+    no_run_vms(&mut cli);
+    cli.call("test.delete_run", json!({"run": r["id"]}))
+        .unwrap();
+}
+
+/// The files of `examples/window-app` in a folder of their own, for the
+/// Windows template of this test.
+fn window_app(to: &std::path::Path, change: impl Fn(&str, String) -> String) {
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/window-app");
+    for dir in ["", "src", "pictures"] {
+        std::fs::create_dir_all(to.join(dir)).unwrap();
+        for file in std::fs::read_dir(from.join(dir)).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            let target = to.join(dir).join(&name);
+            if name.ends_with(".png") {
+                std::fs::copy(file.path(), target).unwrap();
+            } else if file.path().is_file() {
+                let text = std::fs::read_to_string(file.path()).unwrap();
+                std::fs::write(target, change(&name, text)).unwrap();
+            }
+        }
+    }
+}
+
+/// `examples/window-app`: a click finds its button wherever Windows opens
+/// the window, also with the pointer still on it, and a program that does
+/// not draw the tick fails the test (ADR-0044).
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_WINDOWS_DATA_DIR with a Windows template, and the OpenSSH client"]
+fn a_suite_finds_its_way_by_pictures() {
+    let data = env_path("AVM_TEST_WINDOWS_DATA_DIR");
+    let avmd = TestAvmd::start_with_data("wrp", &env_path("AVM_TEST_QEMU_DIR"), &data);
+    let root = avmd.dir.root().join("apps");
+    // With 4 GiB each, both fit into half of a 16 GiB computer.
+    let suite = |text: String| {
+        let target = format!("template: {}\n    memory_mib: 4096", template());
+        text.replace("template: win11", &target)
+    };
+    window_app(&root.join("good"), |name, text| match name {
+        "suite.yaml" => suite(text),
+        _ => text,
+    });
+    window_app(&root.join("broken"), |name, text| match name {
+        "suite.yaml" => suite(text).replace("timeout_secs: 30", "timeout_secs: 8"),
+        "Todo.cs" => {
+            let saves = "delegate { BeginInvoke((Action)Save); };";
+            assert!(text.contains(saves));
+            text.replace(
+                saves,
+                "delegate(object o, ItemCheckEventArgs e) { e.NewValue = CheckState.Unchecked; };",
+            )
+        }
+        _ => text,
+    });
+    let start = |name: &str| {
+        let mut cli = avmd.client(ClientKind::Cli);
+        let file = std::path::absolute(root.join(name).join("suite.yaml")).unwrap();
+        move || {
+            let started = Instant::now();
+            let r = run(&mut cli, json!({"file": file, "wait": true}));
+            (r, started.elapsed().as_secs_f64())
+        }
+    };
+    let (good, broken) = std::thread::scope(|s| {
+        let (good, broken) = (s.spawn(start("good")), s.spawn(start("broken")));
+        (good.join().unwrap(), broken.join().unwrap())
+    });
+    eprintln!(
+        "window-app {{\"seconds\": {:.1}, \"broken\": {:.1}}}",
+        good.1, broken.1
+    );
+    let (good, broken) = (good.0, broken.0);
+    let log = |r: &Value, step: &str| {
+        let dir = PathBuf::from(r["dir"].as_str().unwrap()).join("logs/0-windows-11");
+        let mut files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        let ending = format!("-{step}.stdout");
+        let file = files.find(|f| f.to_string_lossy().ends_with(&ending));
+        std::fs::read_to_string(file.unwrap()).unwrap()
+    };
+    assert_eq!(good["state"], "passed", "{good:#}");
+    let clicks = log(&good, "add-two-tasks");
+    eprintln!("{clicks}{}", log(&good, "the-task-is-still-ticked"));
+    // The second click: the pointer was still on the button.
+    assert_eq!(clicks.matches("clicked at").count(), 2, "{clicks}");
+    assert!(clicks.contains("lower right corner"), "{clicks}");
+
+    let steps = broken["targets"][0]["steps"].as_array().unwrap();
+    let failed: Vec<_> = steps.iter().filter(|s| s["result"] == "fail").collect();
+    assert_eq!(failed.len(), 1, "{broken:#}");
+    assert_eq!(failed[0]["name"], "it is ticked");
+    let why = failed[0]["message"].as_str().unwrap();
+    eprintln!("{why}");
+    assert!(why.contains("The closest place is at ("), "{why}");
+    let dir = PathBuf::from(broken["dir"].as_str().unwrap());
+    let html = std::fs::read_to_string(dir.join("report.html")).unwrap();
+    for name in ["failure", "expected"] {
+        assert!(html.contains(&format!("screenshot-{name}-it-is-ticked.png")));
+    }
+    if let Some(keep) = std::env::var_os("AVM_TEST_KEEP_SCREENS") {
+        let keep = PathBuf::from(keep).join("window-app.html");
+        std::fs::copy(dir.join("report.html"), keep).unwrap();
+    }
+
+    let mut cli = avmd.client(ClientKind::Cli);
+    no_run_vms(&mut cli);
+    for r in [good, broken] {
+        cli.call("test.delete_run", json!({"run": r["id"]}))
+            .unwrap();
+    }
+}

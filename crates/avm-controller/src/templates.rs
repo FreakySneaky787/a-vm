@@ -63,8 +63,8 @@ use crate::Caller;
 use crate::import::check_importable;
 use crate::model::{CreateTemplate, CreateVmFromTemplate, TemplateDeleted, TemplateView};
 use crate::{
-    Controller, ControllerError, DiskImages, KeyGen, Live, Result, VmDetail, check_disk_size,
-    refuse_invalid, remove_file, vm_target,
+    Controller, ControllerError, DiskImages, GuestChannel, KeyGen, Live, Result, VmDetail,
+    check_disk_size, refuse_invalid, remove_file, vm_target,
 };
 
 /// Guest account of a template unless the request names another.
@@ -111,7 +111,7 @@ const POWERDOWN_TIMEOUT: Duration = Duration::from_secs(180);
 /// A screenshot of a running Windows build, for people to look at.
 const SCREENSHOT_EVERY: Duration = Duration::from_secs(60);
 /// The template's SSH client key; VMs from it get a copy.
-const TEMPLATE_KEY: &str = "guest_key";
+pub(crate) const TEMPLATE_KEY: &str = "guest_key";
 pub const MAX_BUILD_TIMEOUT_SECS: u32 = 4 * 3600;
 /// Shortest template id prefix accepted as a reference.
 pub const MIN_TEMPLATE_PREFIX: usize = 4;
@@ -121,7 +121,7 @@ const AGENT_PACKAGE_MANAGER_SECS: u32 = 600;
 /// The SSH server the guest channel needs (ADR-0019). Cloud images ship it.
 const SSH_SERVER: &str = "/usr/sbin/sshd";
 /// File name of a template's base disk in its directory.
-const BASE_DISK: &str = "base.qcow2";
+pub(crate) const BASE_DISK: &str = "base.qcow2";
 /// An ISO template's copy of its ISO, in the template directory.
 const LIVE_ISO: &str = "live.iso";
 /// An ISO template's last screen of a failed probe boot.
@@ -154,7 +154,7 @@ fn hostname_for(name: &str) -> String {
         .collect()
 }
 
-fn truncate(text: &str, max: usize) -> String {
+pub(crate) fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
@@ -181,19 +181,26 @@ fn file_tail(path: &Path, lines: usize) -> String {
 
 /// The shutdowns a build machine reported.
 #[derive(Default)]
-struct Shutdowns {
+pub(crate) struct Shutdowns {
     /// The last one was a guest reboot.
-    rebooting: bool,
+    pub(crate) rebooting: bool,
+    /// The last one was the guest turning itself off.
+    pub(crate) turned_off: bool,
     /// Its reason, e.g. `guest-reset`.
     last: String,
 }
 
 impl Shutdowns {
     /// Notes `event`; returns whether there was one.
-    fn watch(&mut self, event: Option<avm_vm::MachineEvent>) -> bool {
+    pub(crate) fn watch(&mut self, event: Option<avm_vm::MachineEvent>) -> bool {
         match event {
-            Some(avm_vm::MachineEvent::Shutdown { reboot, reason, .. }) => {
+            Some(avm_vm::MachineEvent::Shutdown {
+                guest,
+                reboot,
+                reason,
+            }) => {
                 self.rebooting = reboot;
+                self.turned_off = guest && !reboot;
                 self.last = reason;
                 true
             }
@@ -238,21 +245,24 @@ fn remove_template_dir(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    #[cfg(windows)]
-    {
-        // Windows refuses to delete read-only files.
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(entry.path(), perms);
-                }
-            }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            make_deletable(&entry.path());
         }
     }
     std::fs::remove_dir_all(dir)
+}
+
+/// Windows refuses to delete read-only files, such as a template's disk.
+fn make_deletable(path: &Path) {
+    if cfg!(windows)
+        && let Ok(meta) = std::fs::metadata(path)
+    {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+    }
 }
 
 impl Live {
@@ -273,8 +283,12 @@ impl Live {
     }
 }
 
+/// What a build works with: the template's defaults, guest account, time
+/// limit and source.
+pub(crate) type BuildPlan = (VmConfig, String, Duration, BuildSource);
+
 /// What a build starts from.
-enum BuildSource {
+pub(crate) enum BuildSource {
     /// A Linux cloud image. `offline`: the build guest reaches nothing
     /// outside its VM.
     CloudImage { image: PathBuf, offline: bool },
@@ -283,43 +297,46 @@ enum BuildSource {
     /// A Linux live ISO (spec 2026-12-21): copied and booted once as a
     /// probe. Its settings are in the template's `live_iso`.
     LiveIso { iso: PathBuf },
+    /// Another template and a setup script (ADR-0038).
+    Layer(Box<crate::layers::Layer>),
 }
 
 /// What a finished build recorded.
-struct Built {
-    sha512: String,
-    size: u64,
+pub(crate) struct Built {
+    pub(crate) sha512: String,
+    pub(crate) size: u64,
     /// The host key all VMs of the template share (Windows).
-    host_public_key: Option<String>,
+    pub(crate) host_public_key: Option<String>,
     /// How the guest got the QEMU Guest Agent.
-    guest_agent: GuestAgentSource,
+    pub(crate) guest_agent: GuestAgentSource,
     /// Extra words for the audit detail.
-    note: String,
+    pub(crate) note: String,
     /// The template's defaults as the build finished them (ISO templates:
     /// the ISO's checksum), to record with the template.
-    config: Option<VmConfig>,
+    pub(crate) config: Option<VmConfig>,
 }
 
 /// Everything the build thread needs.
-struct BuildJob {
-    live: Arc<Live>,
-    images: Arc<dyn DiskImages>,
-    backend: Arc<dyn Backend>,
-    keygen: Arc<dyn KeyGen>,
-    layout: DataLayout,
-    run_dir: PathBuf,
-    id: String,
-    source: BuildSource,
+pub(crate) struct BuildJob {
+    pub(crate) live: Arc<Live>,
+    pub(crate) images: Arc<dyn DiskImages>,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) channel: Arc<dyn GuestChannel>,
+    pub(crate) keygen: Arc<dyn KeyGen>,
+    pub(crate) layout: DataLayout,
+    pub(crate) run_dir: PathBuf,
+    pub(crate) id: String,
+    pub(crate) source: BuildSource,
     /// The template's defaults; the build boots with them.
-    config: VmConfig,
-    user: String,
-    timeout: Duration,
-    cancel: Arc<AtomicBool>,
+    pub(crate) config: VmConfig,
+    pub(crate) user: String,
+    pub(crate) timeout: Duration,
+    pub(crate) cancel: Arc<AtomicBool>,
     /// Where `scripts/fetch-openssh-windows.sh` puts the Win32-OpenSSH MSI
     /// and `scripts/fetch-qemu-guest-agent-debian.sh` the agent package.
-    guest_tools: Option<PathBuf>,
+    pub(crate) guest_tools: Option<PathBuf>,
     /// ISO templates with a login: the password the probe logs in with.
-    login_password: Option<String>,
+    pub(crate) login_password: Option<String>,
 }
 
 /// A pinned file in `guest_tools`: `Ok(None)` if it is not there, an error
@@ -372,12 +389,22 @@ pub(crate) fn openssh_msi(guest_tools: Option<&Path>) -> Result<Option<PathBuf>>
     )
 }
 
+/// Refuses the name of a template that exists.
+pub(crate) fn check_name(store: &Store, name: &str) -> Result<()> {
+    if store.template_by_name(name)?.is_some() {
+        return Err(ControllerError::Conflict(format!(
+            "a template named {name:?} already exists"
+        )));
+    }
+    Ok(())
+}
+
 impl BuildJob {
-    fn progress(&self, what: &str) {
+    pub(crate) fn progress(&self, what: &str) {
         self.live.set_progress(&self.id, what);
     }
 
-    fn dir(&self) -> Result<PathBuf> {
+    pub(crate) fn dir(&self) -> Result<PathBuf> {
         self.layout
             .template_dir(&self.id)
             .map_err(|e| ControllerError::Internal(e.to_string()))
@@ -396,6 +423,7 @@ impl BuildJob {
                 }
                 built
             }
+            BuildSource::Layer(layer) => self.run_layer(layer),
         }
     }
 
@@ -449,6 +477,7 @@ impl BuildJob {
             ssh_forward_port: None,
             qga_socket: None,
             restrict_network: false,
+            test_port: None,
             setup_volume: None,
             boot_keys: false,
             // This probe presses the key itself (it launches without the
@@ -613,7 +642,7 @@ impl BuildJob {
         })
     }
 
-    fn stopped(&self) -> Result<()> {
+    pub(crate) fn stopped(&self) -> Result<()> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(ControllerError::Failed("the build was stopped".into()));
         }
@@ -666,6 +695,7 @@ impl BuildJob {
             seal: Some(Seal {
                 require_executables: vec![SSH_SERVER.into()],
             }),
+            test_network: None,
         };
         write_seed_files(&seed, &seed_dir).map_err(|e| ControllerError::Failed(e.to_string()))?;
 
@@ -694,6 +724,7 @@ impl BuildJob {
             ssh_forward_port: None,
             qga_socket: None,
             restrict_network: offline,
+            test_port: None,
             setup_volume: None,
             boot_keys: false,
             boot_menu_enter: false,
@@ -773,7 +804,7 @@ impl BuildJob {
     }
 
     /// Makes the base disk read-only and returns its SHA-512 and size.
-    fn seal_base(&self, base: &Path) -> Result<(String, u64)> {
+    pub(crate) fn seal_base(&self, base: &Path) -> Result<(String, u64)> {
         self.progress("recording the base disk");
         make_read_only(base).map_err(|e| ControllerError::Internal(e.to_string()))?;
         let size = self
@@ -840,18 +871,7 @@ impl BuildJob {
         let _ = std::fs::remove_dir_all(&setup_dir);
         let _ = std::fs::remove_dir_all(&self.run_dir);
         let host_public_key = installed?;
-        // The build's firmware variables and TPM state belong to the build
-        // VM; each VM from the template gets its own.
-        if let Ok(entries) = std::fs::read_dir(&build_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("uefi-vars.") {
-                    let _ = std::fs::remove_file(entry.path());
-                } else if name == "tpm" {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
+        self.drop_firmware_state(&build_dir);
         let (sha512, size) = self.seal_base(&base)?;
         Ok(Built {
             sha512,
@@ -870,6 +890,22 @@ impl BuildJob {
             ),
             config: None,
         })
+    }
+
+    /// Deletes the build's firmware variables and TPM state: they belong to
+    /// the build's guest; each VM from the template gets its own.
+    pub(crate) fn drop_firmware_state(&self, build_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(build_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("uefi-vars.") {
+                let _ = std::fs::remove_file(entry.path());
+            } else if name == "tpm" {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Puts the verified Win32-OpenSSH MSI on the setup volume, so the
@@ -911,6 +947,7 @@ impl BuildJob {
             ssh_forward_port: None,
             qga_socket: None,
             restrict_network: false,
+            test_port: None,
             setup_volume: Some(SetupVolume {
                 dir: setup_dir.to_path_buf(),
                 label: SETUP_VOLUME_LABEL.to_owned(),
@@ -1083,7 +1120,7 @@ impl BuildJob {
         })
     }
 
-    fn serial_tail(&self, build_dir: &Path) -> String {
+    pub(crate) fn serial_tail(&self, build_dir: &Path) -> String {
         self.backend
             .log_files(build_dir)
             .into_iter()
@@ -1128,8 +1165,11 @@ impl BuildJob {
                         self.id
                     );
                 }
-                // The audit detail is short; the full reason is in the record.
-                (false, truncate(&message, 300))
+                // The full reason is in the record. The audit log stays when
+                // the template is deleted, so it never gets what a guest
+                // printed.
+                let detail = avm_domain::report::without_guest_output(&message);
+                (false, truncate(&detail, 300))
             }
         };
         if let Err(e) = store.append_audit(&AuditEvent {
@@ -1198,6 +1238,11 @@ impl Controller {
                 vms.push(vm.config.name);
             }
         }
+        let parent = match &t.parent_id {
+            Some(id) => store.template(id)?.map(|p| p.name),
+            None => None,
+        };
+        let children = store.templates_from(&t.id)?;
         let progress = if t.state == TemplateState::Building {
             self.live.progress(&t.id)
         } else {
@@ -1220,6 +1265,10 @@ impl Controller {
             created_ms: t.created_ms,
             ready_ms: t.ready_ms,
             vms,
+            parent,
+            parent_id: t.parent_id,
+            setup_sha256: t.setup_sha256,
+            children: children.into_iter().map(|c| c.name).collect(),
             kind: if t.config.live_iso.is_some() {
                 "live_iso"
             } else {
@@ -1270,6 +1319,9 @@ impl Controller {
         if let Some(iso) = &req.iso {
             req.iso = Some(self.host_path(client, iso, "the ISO")?);
         }
+        if let Some(setup) = &req.setup {
+            req.setup = Some(self.host_path(client, setup, "the setup script")?);
+        }
         Ok(req)
     }
 
@@ -1297,6 +1349,7 @@ impl Controller {
             live: Arc::clone(&self.live),
             images: Arc::clone(&self.images),
             backend: Arc::clone(&self.backend),
+            channel: Arc::clone(&self.channel),
             keygen: Arc::clone(&self.keygen),
             layout: self.layout.clone(),
             // Short: AF_UNIX socket paths in it are limited to 100 bytes.
@@ -1331,12 +1384,14 @@ impl Controller {
 
     /// The request checks; returns the template to record, its VM defaults,
     /// guest account, build timeout and what the build starts from.
-    #[allow(clippy::type_complexity)]
     fn plan_template(
         &self,
         store: &Store,
         req: &CreateTemplate,
-    ) -> Result<(NewTemplate, (VmConfig, String, Duration, BuildSource))> {
+    ) -> Result<(NewTemplate, BuildPlan)> {
+        if let Some(layer) = self.plan_layer(store, req)? {
+            return Ok(layer);
+        }
         let windows = match req.guest_os {
             GuestOs::Linux => false,
             GuestOs::Windows11 => true,
@@ -1587,12 +1642,7 @@ impl Controller {
                 "build_timeout_secs must be between 60 and {MAX_BUILD_TIMEOUT_SECS}"
             )));
         }
-        if store.template_by_name(&req.name)?.is_some() {
-            return Err(ControllerError::Conflict(format!(
-                "a template named {:?} already exists",
-                req.name
-            )));
-        }
+        check_name(store, &req.name)?;
         let id = store.new_id()?;
         let dir = self
             .layout
@@ -1615,6 +1665,8 @@ impl Controller {
                 config: config.clone(),
                 guest_user: user.clone(),
                 source: label,
+                parent_id: None,
+                setup_sha256: None,
             },
             (config, user, Duration::from_secs(timeout.into()), source),
         ))
@@ -1650,7 +1702,8 @@ impl Controller {
         self.delete_template(client, &id)
     }
 
-    /// Deletes a template that no VM uses, and its directory.
+    /// Deletes a template that no VM and no other template uses, and its
+    /// directory.
     pub fn delete_template(&self, client: &Caller, reference: &str) -> Result<TemplateDeleted> {
         let mut store = self.store();
         let found = Self::find_template(&store, reference);
@@ -1669,6 +1722,14 @@ impl Controller {
                     "template {:?} is used by the VM(s) {}; delete them first",
                     t.name,
                     crate::quoted(&view.vms)
+                )));
+            }
+            if !view.children.is_empty() {
+                return Err(ControllerError::Conflict(format!(
+                    "the template(s) {} are made from template {:?} and need its disk; delete \
+                     them first",
+                    crate::quoted(&view.children),
+                    t.name
                 )));
             }
             store.delete_template(&t.id)?;
@@ -1701,7 +1762,9 @@ impl Controller {
     ) -> Result<VmDetail> {
         let mut store = self.store();
         let created = self.audited(&mut store, client, "vm.create", None, |store| {
-            self.insert_from_template(store, req, None)
+            let created = self.insert_from_template(store, req, None)?;
+            Self::note_maker(store, client, &created.0.id);
+            Ok(created)
         })?;
         drop(store);
         // As `vm.show` has it, with the guest view (template, account,
@@ -1792,8 +1855,9 @@ impl Controller {
         &self,
         store: &mut Store,
         req: &CreateVmFromTemplate,
-        run_id: Option<&str>,
+        for_run: Option<&crate::runs::ForRun<'_>>,
     ) -> Result<(VmDetail, Option<String>, Option<String>)> {
+        let run_id = for_run.map(|r| r.id);
         {
             let t = Self::find_template(store, &req.template)?;
             if t.state != TemplateState::Ready {
@@ -1860,7 +1924,8 @@ impl Controller {
                     return Err(ControllerError::Internal(e.to_string()));
                 }
             };
-            let prepared = self.prepare_guest(&vm.id, &vm_dir, &config, profile, &t);
+            let network = for_run.and_then(|r| r.network.clone());
+            let prepared = self.prepare_guest(&vm.id, &vm_dir, &config, profile, &t, network);
             let (guest, access) = match prepared {
                 Ok(p) => p,
                 Err(e) => {
@@ -1934,6 +1999,7 @@ impl Controller {
         config: &VmConfig,
         profile: GuestProfile,
         template: &TemplateRecord,
+        test_network: Option<avm_guest::testnet::TestNetwork>,
     ) -> Result<(GuestConfig, GuestAccess)> {
         create_private_dir(vm_dir).map_err(|e| ControllerError::Internal(e.to_string()))?;
         let key_path = self
@@ -1978,6 +2044,7 @@ impl Controller {
                     agent: None,
                     start_services: Vec::new(),
                     seal: None,
+                    test_network,
                 };
                 write_seed_files(&seed, &seed_dir)
                     .map_err(|e| ControllerError::Failed(e.to_string()))?;
@@ -2048,6 +2115,37 @@ impl Controller {
             })?;
         }
         Ok(failed)
+    }
+
+    /// Removes what a failed build must not leave behind, as the build does
+    /// itself unless `avmd` was killed: its disk or ISO, and the keys and
+    /// seed that let A-VM into its guest. Those can be a VM's own
+    /// ([`crate::layers`]). The logs stay. Returns whether all of it is gone.
+    pub(crate) fn tidy_failed_builds(&self) -> bool {
+        let templates = self.store().list_templates().unwrap_or_default();
+        let mut tidy = true;
+        for t in templates
+            .iter()
+            .filter(|t| t.state == TemplateState::Failed)
+        {
+            let Ok(dir) = self.layout.template_dir(&t.id) else {
+                continue;
+            };
+            for file in [
+                BASE_DISK,
+                LIVE_ISO,
+                TEMPLATE_KEY,
+                "build_key",
+                "build_key.pub",
+            ] {
+                let path = dir.join(file);
+                make_deletable(&path);
+                tidy &= remove_file(&path).is_ok();
+            }
+            let seed = dir.join("build-seed");
+            tidy &= !seed.exists() || std::fs::remove_dir_all(&seed).is_ok();
+        }
+        tidy
     }
 
     /// Stops running template builds and waits for their threads.

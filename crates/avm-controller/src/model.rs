@@ -199,6 +199,10 @@ pub struct VmDetail {
     /// to the guest's SSH server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_port: Option<u16>,
+    /// The last time an agent looked at the screen or used the mouse and
+    /// the keyboard, since the VM was started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_used: Option<crate::ScreenUse>,
     /// Why the last start failed or the last run crashed, with QEMU's own
     /// message where there is one. Kept until the next error.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,6 +289,38 @@ pub struct CloneVm {
     pub vm: String,
     /// The copy's name.
     pub name: String,
+}
+
+/// `vm.export`: writes the disk of a VM that is off into a file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportVm {
+    /// The VM, by name or id.
+    pub vm: String,
+    /// Absolute path of the new file. Its directory must exist.
+    pub path: PathBuf,
+    /// `qcow2`, `vmdk` or `vhdx`; without it, the path's ending says it.
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// The result of `vm.export`: the file, and what another program has to be
+/// told to start the system in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VmExported {
+    pub vm: String,
+    pub path: PathBuf,
+    pub format: &'static str,
+    /// The length of the file.
+    pub file_bytes: u64,
+    /// The size of the disk that is in it.
+    pub size_bytes: u64,
+    pub guest_os: GuestOs,
+    pub firmware: Firmware,
+    /// The controller the guest had its disk on.
+    pub disk_bus: DiskBus,
+    pub vcpus: u32,
+    pub memory_mib: u32,
 }
 
 /// A VM that boots an ISO template's live ISO (`vm.show`).
@@ -631,6 +667,32 @@ pub struct CreateTemplate {
     /// store; never shown, logged or audited.
     #[serde(default)]
     pub login_password: Option<String>,
+    /// Make it from this ready template (name or id prefix) by running
+    /// `setup` in a guest of it (ADR-0038, protocol 1.42). Guest OS,
+    /// account and firmware are the parent's; `guest_os` is not looked at.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Make it from a copy of this VM (name or id prefix), which was set up
+    /// by hand (protocol 1.43). The VM must be off and come from a template;
+    /// it stays as it is. Everything else is the VM's.
+    #[serde(default)]
+    pub from_vm: Option<String>,
+    /// With `from`: absolute path of the script. Only read.
+    #[serde(default)]
+    pub setup: Option<PathBuf>,
+    /// With `from`: the script's shell; `sh` or `powershell` by the guest.
+    #[serde(default)]
+    pub shell: Option<crate::ExecShell>,
+    /// With `from`: for the build and for VMs of the template; the parent's
+    /// otherwise.
+    #[serde(default)]
+    pub vcpus: Option<u32>,
+    #[serde(default)]
+    pub memory_mib: Option<u32>,
+    /// With `from`, Linux: the disk's size, at least the parent's. Default
+    /// 20 GiB, or the parent's if that is larger.
+    #[serde(default)]
+    pub disk_size_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for CreateTemplate {
@@ -652,6 +714,13 @@ impl std::fmt::Debug for CreateTemplate {
                 "login_password",
                 &self.login_password.as_ref().map(|_| "<hidden>"),
             )
+            .field("from", &self.from)
+            .field("from_vm", &self.from_vm)
+            .field("setup", &self.setup)
+            .field("shell", &self.shell)
+            .field("vcpus", &self.vcpus)
+            .field("memory_mib", &self.memory_mib)
+            .field("disk_size_bytes", &self.disk_size_bytes)
             .finish()
     }
 }
@@ -686,6 +755,17 @@ pub struct TemplateView {
     pub ready_ms: Option<i64>,
     /// Names of the VMs made from this template.
     pub vms: Vec<String>,
+    /// The template it is made from (ADR-0038): its name and id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// SHA-256 of the setup script that made it from its parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_sha256: Option<String>,
+    /// Names of the templates made from this one; while there are any, it
+    /// cannot be deleted.
+    pub children: Vec<String>,
     /// `disk` (a base disk VMs get overlays on) or `live_iso` (VMs boot
     /// the template's copy of an ISO).
     pub kind: &'static str,

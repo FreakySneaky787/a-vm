@@ -22,3 +22,21 @@
 .suite-item { display: flex; flex-direction: column; gap: var(--space-2); padding-bottom: var(--space-3); border-bottom: 1px solid var(--color-border); }
 .suite-item:last-of-type { border-bottom: 0; }
 .suite-step { display: flex; flex-direction: column; gap: var(--space-2); }
+.dialog.cut-dialog { width: calc(100vw - 48px); top: 24px; height: calc(100vh - 48px); max-height: none; overflow: hidden; }
+.cut-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(150px, 220px) minmax(0, 1fr) minmax(200px, 280px); gap: var(--space-4); }
+.cut-body p, .cut-body h3 { margin: 0; }
+.cut-sources, .cut-side { overflow: auto; display: flex; flex-direction: column; gap: var(--space-3); }
+.cut-sources section, .cut-sources section > div { display: flex; flex-direction: column; gap: var(--space-2); }
+.cut-sources button[aria-pressed="true"] { font-weight: 600; }
+.cut-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+/* The padding keeps the lines of a frame at the edge of the picture. */
+.cut-scroll { flex: 1; min-height: 0; overflow: auto; padding: 2px; border: 1px solid var(--color-border); }
+/* The picture's own pixels: nothing is scaled, so a frame is exact. */
+.cut-picture { position: relative; cursor: crosshair; user-select: none; touch-action: none; }
+.cut-picture img { display: block; max-width: none; image-rendering: pixelated; }
+/* Two lines, so that one of them stands out from any picture. */
+.cut-frame, .cut-frame::after { position: absolute; pointer-events: none; outline: 1px solid var(--color-bg); }
+.cut-frame::after { content: ""; inset: -1px; outline-color: var(--color-text); }
+/* A tall one must not push the name and the messages out of sight. */
+.cut-side button { white-space: nowrap; }
+.cut-excerpt { align-self: flex-start; max-width: 100%; max-height: 160px; object-fit: contain; border: 1px solid var(--color-border); image-rendering: pixelated; }

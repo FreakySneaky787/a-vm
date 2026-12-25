@@ -605,8 +605,8 @@ impl Controller {
         }
     }
 
-    /// Removes what the previous controller left unfinished: snapshots and
-    /// half clones. Can take a while: `avmd` runs it beside serving its
+    /// Removes what the previous controller left unfinished: snapshots, half
+    /// clones and the disks and keys of template builds. Can take a while: `avmd` runs it beside serving its
     /// clients. It tries for some seconds, because a `qemu-img` that was
     /// killed with the previous `avmd` can hold its files a little longer.
     pub fn tidy_unfinished(&self) {
@@ -624,7 +624,8 @@ impl Controller {
                 vms.dedup();
                 (vms, store.pending_clones().unwrap_or_default().len())
             };
-            if vms.is_empty() && clones == 0 {
+            let builds_tidy = self.tidy_failed_builds();
+            if vms.is_empty() && clones == 0 && builds_tidy {
                 return;
             }
             for vm in &vms {
@@ -632,7 +633,9 @@ impl Controller {
             }
             std::thread::sleep(TIDY_PAUSE);
         }
-        eprintln!("avm-controller: some unfinished snapshots or copies could not be removed");
+        eprintln!(
+            "avm-controller: some unfinished snapshots, copies or template builds could not be removed"
+        );
     }
 
     /// Refuses `what` while the VM has snapshots.

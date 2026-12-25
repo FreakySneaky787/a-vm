@@ -8,9 +8,22 @@
 use std::path::Path;
 
 use avm_domain::{Display, VmState};
+use avm_storage::VmRecord;
 
 use crate::Caller;
 use crate::{Controller, ControllerError, Result, vm_target};
+
+/// Refuses a VM without a screen, and says how to give it one.
+pub(crate) fn ensure_display(vm: &VmRecord) -> Result<()> {
+    if vm.config.display == Display::Vga {
+        return Ok(());
+    }
+    Err(ControllerError::InvalidState(format!(
+        "VM {:?} has no display (display: none); give it one with \
+         `avm vm edit {} --display vga` while it is stopped",
+        vm.config.name, vm.config.name
+    )))
+}
 
 impl Controller {
     /// Checks that the VM has a display and is running or paused, then
@@ -26,13 +39,7 @@ impl Controller {
         let checked = {
             let store = self.store();
             Self::find_vm(&store, reference).and_then(|vm| {
-                if vm.config.display != Display::Vga {
-                    return Err(ControllerError::InvalidState(format!(
-                        "VM {:?} has no display (display: none); give it one with \
-                         `avm vm edit {} --display vga` while it is stopped",
-                        vm.config.name, vm.config.name
-                    )));
-                }
+                ensure_display(&vm)?;
                 if !matches!(vm.state, VmState::Running | VmState::Paused) {
                     return Err(ControllerError::InvalidState(format!(
                         "VM {:?} is {}; its console exists only while it runs",
@@ -49,7 +56,7 @@ impl Controller {
                 return self.audited(&mut store, client, "console.open", None, |_| Err(e));
             }
         };
-        let run_dir = self.run_root.join("vms").join(&vm.id);
+        let run_dir = self.vm_run_dir(&vm.id);
         // Opening binds a listener and reads noVNC: not under the lock.
         let opened = open(&avm_vm::vnc_socket(&run_dir));
         let mut store = self.store();

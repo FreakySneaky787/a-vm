@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // The VM manager's avmd methods (PHASE5_PLAN.md D13), with the parameter
 // names of crates/avmd/src/methods.rs. User actions: avmd may be started.
-import { call } from "./avmd";
+import { call, type CallOptions } from "./avmd";
 import { openStream, type Stream } from "./stream";
-import type { DiskView, MediaView, PasswordSet, VmChanges, VmDeleted, VmDetail, VmLogs } from "./types";
+import type { DiskView, MediaView, PasswordSet, VmChanges, VmDeleted, VmDetail, VmExported, VmLogs } from "./types";
+
+/** What `vm.export` writes. */
+export const EXPORT_FORMATS = ["qcow2", "vmdk", "vhdx"] as const;
+export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 
 export const vms = {
-  show: (vm: string) => call<VmDetail>("vm.show", { vm }),
+  show: (vm: string, o?: CallOptions) => call<VmDetail>("vm.show", { vm }, o),
   edit: (vm: string, changes: VmChanges) => call<VmDetail>("vm.edit", { vm, changes }),
   /** Copies a VM into a new one; `onProgress` gets the percentage, and
    * stopping the stream cancels the copy. */
   clone: (vm: string, name: string, onProgress: (percent: number) => void): Promise<Stream<VmDetail>> =>
     openStream<VmDetail>("vm.clone", { vm, name }, (method, params) => {
       if (method === "vm.clone_progress") onProgress((params as { percent: number }).percent);
+    }),
+  /** Writes the VM's disk into the new file `path`; progress and stopping
+   * as for `clone`. */
+  exportTo: (vm: string, path: string, format: ExportFormat, onProgress: (percent: number) => void): Promise<Stream<VmExported>> =>
+    openStream<VmExported>("vm.export", { vm, path, format }, (method, params) => {
+      if (method === "vm.export_progress") onProgress((params as { percent: number }).percent);
     }),
   remove: (vm: string, keepDisks: boolean) => call<VmDeleted>("vm.delete", { vm, keep_disks: keepDisks }),
   start: (vm: string) => call<VmDetail>("vm.start", { vm }),

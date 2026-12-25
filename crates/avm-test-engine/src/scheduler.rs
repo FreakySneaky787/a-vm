@@ -95,6 +95,7 @@ mod tests {
             max_guest_ram: 16 * GIB,
             min_free_disk: 10 * GIB,
             max_artifact_bytes: GIB,
+            keep_runs: 0,
         }
     }
 

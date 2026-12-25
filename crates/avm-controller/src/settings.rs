@@ -6,6 +6,7 @@
 
 use avm_domain::host_resources::host_memory_bytes;
 use avm_domain::run::{Ceilings, SETTINGS};
+use avm_storage::Store;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -45,10 +46,14 @@ impl Controller {
     /// The ceilings in force: the defaults with the stored settings applied.
     /// A stored value that is no longer valid is ignored.
     pub fn ceilings(&self) -> Result<Ceilings> {
+        Self::ceilings_in(&self.store())
+    }
+
+    /// The same for a caller that holds the store.
+    pub(crate) fn ceilings_in(store: &Store) -> Result<Ceilings> {
         let mut c = host_defaults();
         // Other settings (e.g. `mcp.enabled`) share the table.
-        let ceilings = self
-            .store()
+        let ceilings = store
             .list_settings()?
             .into_iter()
             .filter(|(key, _)| SETTINGS.iter().any(|s| s.key == key));

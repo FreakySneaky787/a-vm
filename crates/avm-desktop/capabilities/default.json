@@ -13,6 +13,7 @@
     "allow-avmd-cancel-stream",
     "allow-open-console-window",
     "allow-open-run-folder",
+    "allow-open-run-report",
     "allow-read-suite-file",
     "allow-write-suite-file",
     "allow-replace-older-avmd",

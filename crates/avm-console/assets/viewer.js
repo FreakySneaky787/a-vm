@@ -5,16 +5,12 @@
 // wires it to the session's WebSocket.
 
 import RFB from './novnc/core/rfb.js';
+import { again, app } from './start.js';
 
 const status = document.getElementById('status');
 const cad = document.getElementById('cad');
 const base = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
 const url = 'ws://' + location.host + base + 'websockify';
-// Opened by the desktop application (`?app`), which has its own Reconnect.
-const app = new URLSearchParams(location.search).has('app');
-const again = app
-    ? 'Use Reconnect in A-VM for a new session.'
-    : 'Run `avm console` again for a new session.';
 
 const rfb = new RFB(document.getElementById('screen'), url, { shared: true });
 rfb.scaleViewport = true;

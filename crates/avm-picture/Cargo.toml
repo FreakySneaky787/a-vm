@@ -1,0 +1,16 @@
+[package]
+name = "avm-picture"
+description = "Finds an excerpt of a picture in a picture of a VM's screen."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+avm-domain = { path = "../avm-domain" }
+# Reads what QEMU and people save (ADR-0044; user decision 2026-12-24).
+png = "0.18"
+
+[lints]
+workspace = true

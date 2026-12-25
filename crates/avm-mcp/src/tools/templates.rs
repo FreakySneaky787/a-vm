@@ -44,7 +44,11 @@ pub(super) const CREATE: Tool = Tool {
         (`image`, e.g. a Debian genericcloud qcow2), a Windows 11 template from the \
         user's installation ISO (`iso`), or a Linux live ISO template (`iso` with \
         `guest_os: linux`), whose VMs boot the ISO as it is, without a login: suites \
-        check them with serial, screenshot and keys steps. Paths are on the host, absolute or relative to \
+        check them with serial, screenshot and keys steps. Or make one from a template \
+        that exists (`from`) by running a script (`setup`) in it, for example to install a \
+        toolchain once instead of in every run; what the script leaves behind, secrets \
+        too, is in every VM of the new template. Or make one from a VM that is off and came \
+        from a template (`from_vm`), as it was set up by hand. Paths are on the host, absolute or relative to \
         the project directory, and must lie in the project directory or a directory the \
         user allowed (`avm mcp allow`). Returns at once in state building; a Linux build \
         takes about a minute, a Windows build up to two hours. Poll template_show.",
@@ -58,7 +62,7 @@ pub(super) const DELETE: Tool = Tool {
     name: "template_delete",
     title: "Delete a template",
     description: "Delete a template and its base image. Refused while VMs created from \
-        it exist (delete them first) or while it builds. Cannot be undone.",
+        it or templates made from it exist (delete them first) or while it builds. Cannot be undone.",
     input_schema: show_input,
     output_schema: deleted_schema,
     effect: Effect::Destructive { idempotent: false },
@@ -85,6 +89,10 @@ fn view(t: &Value) -> Value {
             "created_ms",
             "ready_ms",
             "vms",
+            "parent",
+            "parent_id",
+            "setup_sha256",
+            "children",
             "kind",
             "boot_menu_enter",
             "ready_text",
@@ -112,6 +120,10 @@ fn view_schema() -> Value {
             "created_ms": { "type": "integer" },
             "ready_ms": { "type": "integer" },
             "vms": { "type": "array", "items": { "type": "string" }, "description": "VMs created from it." },
+            "parent": { "type": "string", "description": "The template it lies on: made from it with a setup script, or from a VM of it." },
+            "parent_id": { "type": "string" },
+            "setup_sha256": { "type": "string", "description": "SHA-256 of that setup script." },
+            "children": { "type": "array", "items": { "type": "string" }, "description": "Templates made from it; it cannot be deleted while there are any." },
             "kind": { "type": "string", "enum": ["disk", "live_iso"], "description": "live_iso: its VMs boot an ISO as it is; with login_user, test runs log in on its serial console." },
             "boot_menu_enter": { "type": "boolean", "description": "Live ISO: Enter is pressed at a still boot menu." },
             "ready_text": { "type": "string", "description": "Live ISO: the serial text that makes its VMs ready." },
@@ -157,6 +169,7 @@ fn template_list(ctx: &mut Ctx<'_>, _args: &Map<String, Value>) -> Result<Output
     Ok(Output {
         summary,
         structured: json!({ "templates": templates }),
+        image: None,
     })
 }
 
@@ -178,6 +191,7 @@ fn template_show(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output,
     Ok(Output {
         summary: format!("template {}", line(&t)),
         structured: t,
+        image: None,
     })
 }
 
@@ -216,6 +230,34 @@ fn create_input() -> Value {
                 "type": "string", "minLength": 1, "maxLength": 256,
                 "description": "Linux ISO: the password of login_user. Kept only in A-VM's store; it is never returned, logged or shown."
             },
+            "from": {
+                "type": "string", "minLength": 1,
+                "description": "Make it from this ready template (name or id prefix) with `setup`. The guest system, account and firmware are that template's."
+            },
+            "from_vm": {
+                "type": "string", "minLength": 1,
+                "description": "Make it from this VM (name or id prefix), which must be off and come from a template. The VM is copied and stays as it is; its files are in every VM of the new template. Takes no other field than name."
+            },
+            "setup": {
+                "type": "string", "minLength": 1,
+                "description": "With from: path of the script to run in the guest (at most 28 KiB), as the guest account, which may use sudo or is an administrator. It must end with exit code 0 and must not restart the guest."
+            },
+            "shell": {
+                "type": "string", "enum": ["sh", "bash", "powershell"],
+                "description": "With from: the script's shell. Default: sh for Linux, powershell for Windows."
+            },
+            "vcpus": {
+                "type": "integer", "minimum": 1, "maximum": 255,
+                "description": "With from: for the build and for VMs of the template; default: that template's."
+            },
+            "memory_mib": {
+                "type": "integer", "minimum": 128,
+                "description": "With from: as vcpus."
+            },
+            "disk_size_gib": {
+                "type": "integer", "minimum": 1, "maximum": 65536,
+                "description": "With from, Linux: the disk's size; default 20, or more if that template's disk is larger."
+            },
             "edition": {
                 "type": "string", "minLength": 1,
                 "description": "Windows: the edition to install, e.g. \"Windows 11 Pro\"."
@@ -226,11 +268,11 @@ fn create_input() -> Value {
             },
             "offline": {
                 "type": "boolean",
-                "description": "Linux: build without network access in the guest."
+                "description": "Linux image, or from a Linux template: build without network access in the guest."
             },
             "build_timeout_secs": {
                 "type": "integer", "minimum": 60, "maximum": 86400,
-                "description": "How long the build may take."
+                "description": "How long the build may take; with from, how long the script may run (default 3600)."
             }
         }),
         &["name"],
@@ -240,7 +282,77 @@ fn create_input() -> Value {
 /// Starting a build checks and copies the source before it returns.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The fields that go with `from` only.
+const LAYER_FIELDS: [&str; 5] = ["setup", "shell", "vcpus", "memory_mib", "disk_size_gib"];
+/// The fields of the other kinds of templates.
+const SOURCE_FIELDS: [&str; 9] = [
+    "image",
+    "iso",
+    "guest_os",
+    "boot_menu_enter",
+    "ready_text",
+    "login_user",
+    "login_password",
+    "edition",
+    "firmware",
+];
+
+/// The parameters of a template made from the template `from`.
+fn layer_params(ctx: &Ctx<'_>, args: &Map<String, Value>, from: &str) -> Result<Value, ToolError> {
+    if let Some(key) = SOURCE_FIELDS.iter().find(|k| args.contains_key(**k)) {
+        return Err(ToolError::new(format!(
+            "`{key}` does not go with `from`: the guest system is that template's"
+        )));
+    }
+    let setup = string_arg(args, "setup")
+        .ok_or_else(|| ToolError::new("`from` needs `setup`, the script to run in the guest"))?;
+    let mut params = json!({
+        "name": required(args, "name"),
+        "from": from,
+        "setup": ctx.host_path(setup, "setup")?,
+    });
+    if let Some(shell) = string_arg(args, "shell") {
+        params["shell"] = json!(shell);
+    }
+    for key in ["vcpus", "memory_mib"] {
+        if let Some(n) = u64_arg(args, key) {
+            params[key] = json!(n);
+        }
+    }
+    if let Some(gib) = u64_arg(args, "disk_size_gib") {
+        params["disk_size_bytes"] = json!(gib << 30);
+    }
+    Ok(params)
+}
+
+/// The parameters of a template made from the VM `from_vm`.
+fn vm_params(args: &Map<String, Value>, vm: &str) -> Result<Value, ToolError> {
+    if let Some(key) = args.keys().find(|k| *k != "name" && *k != "from_vm") {
+        return Err(ToolError::new(format!(
+            "`{key}` does not go with `from_vm`: everything comes from the VM"
+        )));
+    }
+    Ok(json!({ "name": required(args, "name"), "from_vm": vm }))
+}
+
 fn template_create(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, ToolError> {
+    let params = if let Some(vm) = string_arg(args, "from_vm") {
+        vm_params(args, vm)?
+    } else if let Some(from) = string_arg(args, "from") {
+        layer_params(ctx, args, from)?
+    } else {
+        source_params(ctx, args)?
+    };
+    start_build(ctx, args, params)
+}
+
+/// The parameters of a template built from an image or ISO.
+fn source_params(ctx: &Ctx<'_>, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    if let Some(key) = LAYER_FIELDS.iter().find(|k| args.contains_key(**k)) {
+        return Err(ToolError::new(format!(
+            "`{key}` goes with `from`, the template to make this one from"
+        )));
+    }
     let mut params = json!({ "name": required(args, "name") });
     let linux_iso =
         string_arg(args, "iso").is_some() && string_arg(args, "guest_os") == Some("linux");
@@ -286,7 +398,8 @@ fn template_create(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Outpu
         }
         _ => {
             return Err(ToolError::new(
-                "give exactly one of `image` (a Linux cloud image) and `iso` (a Windows 11 ISO)",
+                "give exactly one of `image` (a Linux cloud image), `iso` (a Windows 11 ISO, or a \
+                 Linux live ISO), `from` (a template to make this one from) and `from_vm` (a VM)",
             ));
         }
     }
@@ -295,6 +408,14 @@ fn template_create(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Outpu
             params[key] = json!(v);
         }
     }
+    Ok(params)
+}
+
+fn start_build(
+    ctx: &mut Ctx<'_>,
+    args: &Map<String, Value>,
+    mut params: Value,
+) -> Result<Output, ToolError> {
     if let Some(secs) = u64_arg(args, "build_timeout_secs") {
         params["build_timeout_secs"] = json!(secs);
     }
@@ -308,6 +429,7 @@ fn template_create(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Outpu
             line(&t)
         ),
         structured: t,
+        image: None,
     })
 }
 
@@ -348,5 +470,6 @@ fn template_delete(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Outpu
     Ok(Output {
         summary,
         structured: Value::Object(pick(&d, &["id", "name", "leftover_files"])),
+        image: None,
     })
 }

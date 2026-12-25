@@ -10,9 +10,11 @@
 //! `[A-Za-z0-9+/=]`, nothing for `cmd.exe` to interpret). The bootstrap
 //! reads one line from the session's stdin, byte by byte so that nothing
 //! after it is consumed: the base64 of a UTF-8 PowerShell script, which it
-//! runs. Every value in that script (program, arguments, paths, environment)
-//! is embedded as base64 and decoded in the guest, so no value is ever
-//! parsed as PowerShell.
+//! runs. That script is the same for every call of an operation. It reads the
+//! values (program, arguments, paths, environment, passwords) from a second
+//! line, so no value is ever parsed as PowerShell, and none is part of a
+//! script's text: Windows PowerShell writes the text of scripts that look
+//! suspicious to it into the guest's event log, where it stays (2026-12-24).
 //!
 //! PowerShell itself never reads the rest of stdin. In Windows PowerShell
 //! 5.1 under OpenSSH, fast reads of a redirected stdin stall after some tens
@@ -42,11 +44,27 @@ pub const WINDOWS_BOOTSTRAP: &str = concat!(
     "[Text.Encoding]::ASCII.GetString($m.ToArray()))))"
 );
 
-/// Decodes the embedded values; first line of every script.
-const DECODE: &str =
-    "function D([string]$b) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) }\n";
+/// Start of every script: `$line` becomes the second line of the session's
+/// stdin, read byte by byte like the first.
+const READ_LINE: &str = r#"$m = New-Object IO.MemoryStream
+while (($c = $s.ReadByte()) -ge 0 -and $c -ne 10) { $m.WriteByte($c) }
+$line = [Text.Encoding]::ASCII.GetString($m.ToArray())
+"#;
 
-/// Runs `$prog $cmdArgs` (or the PowerShell script `$script`) in `$cwd`
+/// Sets the variables that a [`values_line`] in `$line` names, and `$envs`.
+/// No cmdlet gets a value: a guest can log what its cmdlets are given.
+pub(crate) const SET_VALUES: &str = r#"$envs = @{}
+foreach ($one in $line.Split(' ')) {
+  $at = $one.IndexOf(':')
+  if ($at -lt 1) { continue }
+  $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($one.Substring($at + 1)))
+  $name = $one.Substring(0, $at)
+  if ($name.StartsWith('env.')) { $envs[$name.Substring(4)] = $text }
+  else { $ExecutionContext.SessionState.PSVariable.Set($name, $text) }
+}
+"#;
+
+/// Runs the PowerShell script `$script`, or else `$prog $cmdArgs`, in `$cwd`
 /// with `$envs`, as described in the module documentation. Exit codes: the
 /// command's own; 125 if the wrapper failed, 126 for a missing directory,
 /// 127 if the program cannot be started, 137 after the session ended.
@@ -74,7 +92,15 @@ try {
   $i.RedirectStandardInput = $true
   if ($cwd -ne '') { $i.WorkingDirectory = [IO.Path]::GetFullPath($cwd) }
   foreach ($k in $envs.Keys) { $i.EnvironmentVariables[$k] = $envs[$k] }
-  try { $p = [Diagnostics.Process]::Start($i) } catch {
+  try {
+    # Windows looks for a program at a relative path in the folder of this
+    # script, not in that of the command. The ending .exe may be left out.
+    if ($cwd -ne '' -and $prog -match '[\\/]' -and -not [IO.Path]::IsPathRooted($prog)) {
+      $there = [IO.Path]::GetFullPath([IO.Path]::Combine($i.WorkingDirectory, $prog))
+      foreach ($f in "$there.exe", $there) { if ([IO.File]::Exists($f)) { $i.FileName = $f } }
+    }
+    $p = [Diagnostics.Process]::Start($i)
+  } catch {
     $e = $_.Exception; if ($null -ne $e.InnerException) { $e = $e.InnerException }
     [Console]::Error.WriteLine("avm-exec: ${prog}: $($e.Message)"); exit 127
   }
@@ -120,8 +146,8 @@ try {
 }
 "#;
 
-/// A Windows guest operation: the SSH command, and the line to write to
-/// the session's stdin before anything else.
+/// A Windows guest operation: the SSH command, and the two lines (script and
+/// values) to write to the session's stdin before anything else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsOp {
     pub command: GuestCommand,
@@ -184,27 +210,35 @@ pub fn windows_powershell_script(text: &str) -> String {
     )
 }
 
-/// A value for a generated script: decoded in the guest, never parsed.
-fn ps_value(value: &str) -> String {
-    format!("(D '{}')", base64_encode(value.as_bytes()))
+/// The values of a script, by the names of their PowerShell variables, on
+/// one line that [`SET_VALUES`] reads. The name of an environment variable
+/// has `env.` in front of it.
+pub(crate) fn values_line<'a>(values: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let one = |(name, value): (&str, &str)| {
+        debug_assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._".contains(c))
+        );
+        format!("{name}:{}", base64_encode(value.as_bytes()))
+    };
+    values.into_iter().map(one).collect::<Vec<_>>().join(" ")
 }
 
-/// An operation that runs `body` after setting each `(name, value)` as the
-/// PowerShell variable `$name`, the value embedded as base64. `name` must
-/// be a plain identifier.
-pub(crate) fn windows_script_op(vars: &[(&str, &str)], body: &str) -> WindowsOp {
-    let mut script = String::from(DECODE);
-    for (name, value) in vars {
-        debug_assert!(name.chars().all(|c| c.is_ascii_alphanumeric()));
-        script.push_str(&format!("${name} = {}\n", ps_value(value)));
-    }
-    script.push_str(body);
-    op(script)
+/// The names and values of environment variables, for a [`values_line`].
+pub(crate) fn env_values(env: &[(String, String)]) -> Vec<(String, &str)> {
+    env.iter()
+        .map(|(name, value)| (format!("env.{name}"), value.as_str()))
+        .collect()
 }
 
-fn op(script: String) -> WindowsOp {
-    let mut header = base64_encode(script.as_bytes()).into_bytes();
-    header.push(b'\n');
+/// An operation that runs `body` with these values as variables.
+pub(crate) fn windows_script_op<'a>(
+    values: impl IntoIterator<Item = (&'a str, &'a str)>,
+    body: &str,
+) -> WindowsOp {
+    let script = format!("{READ_LINE}{SET_VALUES}{body}");
+    let values = values_line(values);
+    let header = format!("{}\n{values}\n", base64_encode(script.as_bytes())).into_bytes();
     WindowsOp {
         command: GuestCommand {
             program: "powershell.exe".into(),
@@ -273,52 +307,31 @@ pub fn windows_exec_op(
     cwd: Option<&str>,
     env: &[(String, String)],
 ) -> WindowsOp {
-    let mut script = String::from(DECODE);
-    match command {
+    let joined;
+    let mut values = match command {
         WindowsCommand::Program { program, args } => {
-            script.push_str(&format!("$prog = {}\n", ps_value(program)));
-            script.push_str(&format!(
-                "$cmdArgs = {}\n",
-                ps_value(&windows_command_line(args))
-            ));
-            script.push_str("$script = $null\n");
+            joined = windows_command_line(args);
+            vec![("prog", *program), ("cmdArgs", &joined)]
         }
-        WindowsCommand::PowerShell { script: body } => {
-            script.push_str("$prog = ''\n$cmdArgs = ''\n");
-            script.push_str(&format!("$script = {}\n", ps_value(body)));
-        }
-    }
-    script.push_str(&format!("$cwd = {}\n", ps_value(cwd.unwrap_or_default())));
-    script.push_str("$envs = @{}\n");
-    for (name, value) in env {
-        script.push_str(&format!(
-            "$envs[{}] = {}\n",
-            ps_value(name),
-            ps_value(value)
-        ));
-    }
-    script.push_str(WINDOWS_EXEC_WRAPPER);
-    op(script)
+        WindowsCommand::PowerShell { script } => vec![("script", *script)],
+    };
+    values.push(("cwd", cwd.unwrap_or_default()));
+    let env = env_values(env);
+    values.extend(env.iter().map(|(name, value)| (name.as_str(), *value)));
+    windows_script_op(values, WINDOWS_EXEC_WRAPPER)
 }
 
-fn tar_op(parent: Option<&str>, path: Option<&str>, tar_args: &[String]) -> WindowsOp {
-    let mut script = String::from(DECODE);
-    let value = |v: Option<&str>| v.map(ps_value).unwrap_or_else(|| "$null".into());
-    script.push_str(&format!("$parent = {}\n", value(parent)));
-    script.push_str(&format!("$path = {}\n", value(path)));
-    script.push_str(&format!(
-        "$tarArgs = {}\n",
-        ps_value(&windows_command_line(tar_args))
-    ));
-    script.push_str(WINDOWS_TAR_WRAPPER);
-    op(script)
+/// `what` is `parent` or `path` with its value.
+fn tar_op(what: (&str, &str), tar_args: &[String]) -> WindowsOp {
+    let args = windows_command_line(tar_args);
+    windows_script_op([what, ("tarArgs", &args)], WINDOWS_TAR_WRAPPER)
 }
 
 /// Unpacks an upload's tar stream (the session's stdin after the header)
 /// in `parent`, creating it first.
 pub fn windows_upload_op(parent: &str) -> WindowsOp {
     let args = ["-x", "-f", "-", "-C", parent].map(String::from);
-    tar_op(Some(parent), None, &args)
+    tar_op(("parent", parent), &args)
 }
 
 /// Packs `name` inside `parent` as a tar stream on stdout.
@@ -329,7 +342,7 @@ pub fn windows_download_op(parent: &str, name: &str) -> WindowsOp {
         format!("{parent}\\{name}")
     };
     let args = ["-c", "-f", "-", "-C", parent, "--", name].map(String::from);
-    tar_op(None, Some(&path), &args)
+    tar_op(("path", &path), &args)
 }
 
 /// Splits a Windows guest path for a transfer into its parent directory and
@@ -371,16 +384,34 @@ pub fn split_windows_guest_path(path: &str) -> Result<(String, String), String> 
     Ok((parent, name.to_owned()))
 }
 
+/// What a guest gets from `op`: the script, and its values by name.
+#[cfg(test)]
+pub(crate) fn sent(op: &WindowsOp) -> (String, std::collections::BTreeMap<String, String>) {
+    let decode = |b64: &str| {
+        String::from_utf8(crate::encoding::base64_decode(b64).expect("base64")).unwrap()
+    };
+    let text = std::str::from_utf8(&op.header).unwrap();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let [script, values, ""] = lines[..] else {
+        panic!("not two lines: {text}")
+    };
+    (decode(script), values_of(values))
+}
+
+/// The values on a line that [`values_line`] made.
+#[cfg(test)]
+pub(crate) fn values_of(line: &str) -> std::collections::BTreeMap<String, String> {
+    let one = |one: &str| {
+        let (name, value) = one.split_once(':').expect("name:value");
+        let value = crate::encoding::base64_decode(value).expect("base64");
+        (name.to_owned(), String::from_utf8(value).unwrap())
+    };
+    line.split(' ').map(one).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::base64_decode;
-
-    fn script_of(op: &WindowsOp) -> String {
-        let line = std::str::from_utf8(&op.header).unwrap();
-        assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
-        String::from_utf8(base64_decode(line.trim_end()).unwrap()).unwrap()
-    }
 
     #[test]
     fn windows_bash_script_carries_the_text_as_base64() {
@@ -458,45 +489,50 @@ mod tests {
     }
 
     #[test]
-    fn values_reach_the_script_only_as_base64() {
+    fn values_never_become_part_of_a_script() {
+        // Windows PowerShell writes the whole text of a script that looks
+        // suspicious to it into the guest's event log.
         let evil = "'; Remove-Item C:\\ -Recurse; '$(calc)";
-        let op = windows_exec_op(
-            &WindowsCommand::Program {
-                program: evil,
-                args: &[evil.into()],
-            },
-            Some(evil),
-            &[("NAME".into(), evil.into())],
-        );
-        let script = script_of(&op);
-        assert!(!script.contains("calc"), "{script}");
-        assert!(script.contains("$envs[(D 'TkFNRQ==')] = (D '"));
+        let program = WindowsCommand::Program {
+            program: evil,
+            args: &[evil.into()],
+        };
+        let env = [("NAME".to_owned(), evil.to_owned())];
+        let (script, values) = sent(&windows_exec_op(&program, Some(evil), &env));
         assert!(script.ends_with(WINDOWS_EXEC_WRAPPER));
-        assert!(script.contains("$script = $null"));
+        assert_eq!(values["prog"], evil);
+        assert_eq!(values["cmdArgs"], windows_quote_arg(evil));
+        assert_eq!(values["cwd"], evil);
+        assert_eq!(values["env.NAME"], evil);
+        assert_eq!(values.len(), 4);
         // Output is UTF-8: the console code page is switched before the start.
+        // A program at a relative path is looked for in the command's folder,
+        // before it starts.
+        let there = WINDOWS_EXEC_WRAPPER.find("$i.FileName = $f").unwrap();
+        assert!(there < WINDOWS_EXEC_WRAPPER.find("Process]::Start").unwrap());
         let utf8 = WINDOWS_EXEC_WRAPPER.find("UTF8Encoding").unwrap();
         assert!(utf8 < WINDOWS_EXEC_WRAPPER.find("Process]::Start").unwrap());
 
-        let ps = windows_exec_op(&WindowsCommand::PowerShell { script: evil }, None, &[]);
-        let script = script_of(&ps);
-        assert!(!script.contains("calc"));
-        assert!(script.contains("$prog = ''"));
-        assert!(!script.contains("$script = $null"));
+        let run = WindowsCommand::PowerShell { script: evil };
+        let (same, values) = sent(&windows_exec_op(&run, None, &[]));
+        assert_eq!(same, script, "the script is always the same");
+        assert_eq!(values["script"], evil);
+        assert_eq!(values["cwd"], "");
+        assert_eq!(values.len(), 2);
     }
 
     #[test]
     fn transfer_scripts_carry_tar_arguments() {
-        let up = script_of(&windows_upload_op(r"C:\my dir"));
-        let tar = base64_encode(br#"-x -f - -C "C:\my dir""#);
-        assert!(up.contains(&format!("$tarArgs = (D '{tar}')")), "{up}");
-        assert!(up.contains("$path = $null"));
+        let (up, values) = sent(&windows_upload_op(r"C:\my dir"));
+        assert_eq!(values["tarArgs"], r#"-x -f - -C "C:\my dir""#);
+        assert_eq!(values["parent"], r"C:\my dir");
+        assert_eq!(values.len(), 2, "no path");
 
-        let down = script_of(&windows_download_op(r"C:\", "-x y"));
-        let tar = base64_encode(br#"-c -f - -C C:\ -- "-x y""#);
-        assert!(down.contains(&format!("$tarArgs = (D '{tar}')")), "{down}");
-        let path = base64_encode(br"C:\-x y");
-        assert!(down.contains(&format!("$path = (D '{path}')")), "{down}");
-        assert!(down.contains("$parent = $null"));
+        let (down, values) = sent(&windows_download_op(r"C:\", "-x y"));
+        assert_eq!(values["tarArgs"], r#"-c -f - -C C:\ -- "-x y""#);
+        assert_eq!(values["path"], r"C:\-x y");
+        assert_eq!(values.len(), 2, "no parent");
+        assert_eq!(up, down);
     }
 
     #[test]

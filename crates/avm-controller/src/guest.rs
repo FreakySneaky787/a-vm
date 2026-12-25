@@ -196,6 +196,13 @@ pub fn ssh_failure_reason(stderr: &str, user: &str) -> String {
         "the guest's SSH host key does not match the key A-VM pinned for this VM".to_owned()
     } else if text.contains("Permission denied") {
         format!("the guest refused A-VM's key for the account {user:?}")
+    } else if text.contains("client_loop")
+        // Without the first words, there was no session yet.
+        || (text.lines())
+            .any(|l| l.starts_with("Connection to ") && l.contains("closed by remote host"))
+    {
+        "the connection to the guest broke in the middle; what was running in it may be half done"
+            .to_owned()
     } else if text.contains("Connection refused")
         || text.contains("Connection reset")
         || text.contains("Connection closed")
@@ -474,7 +481,7 @@ impl Controller {
                 )));
             }
         };
-        let run_dir = self.run_root.join("vms").join(&id);
+        let run_dir = self.vm_run_dir(&id);
         avm_storage::create_private_dir(&run_dir)
             .map_err(|e| ControllerError::Internal(format!("{}: {e}", run_dir.display())))?;
         let shot = run_dir.join("ready.png");
@@ -642,7 +649,7 @@ impl Controller {
             ControllerError::Internal(format!("VM {name:?} has no guest credentials"))
         })?;
         drop(store);
-        let run_dir = self.run_root.join("vms").join(&vm.id);
+        let run_dir = self.vm_run_dir(&vm.id);
         avm_storage::create_private_dir(&run_dir)
             .map_err(|e| ControllerError::Internal(format!("run directory: {e}")))?;
         let known_hosts = run_dir.join("known_hosts");
@@ -675,6 +682,23 @@ mod tests {
         );
         assert!(r.starts_with("no SSH server answers"), "{r}");
         assert!(r.ends_with("(ssh: kex_exchange_identification: read: Connection reset by peer)"));
+        // Both ends say this before there is a session, too.
+        for early in [
+            "kex_exchange_identification: Connection closed by remote host",
+            "Connection closed by 127.0.0.1 port 50022",
+        ] {
+            let r = ssh_failure_reason(early, "avm");
+            assert!(r.starts_with("no SSH server answers"), "{r}");
+        }
+        // These come once a session was there, so a server did answer.
+        for broke in [
+            "client_loop: send disconnect: Connection reset",
+            "Connection to 127.0.0.1 closed by remote host.",
+        ] {
+            let r = ssh_failure_reason(broke, "avm");
+            assert!(r.starts_with("the connection to the guest broke"), "{r}");
+            assert!(r.ends_with(&format!("(ssh: {broke})")), "{r}");
+        }
         let r = ssh_failure_reason("Host key verification failed.", "avm");
         assert!(r.contains("does not match"), "{r}");
         let r = ssh_failure_reason("avm@127.0.0.1: Permission denied (publickey).", "avm");

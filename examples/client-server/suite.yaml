@@ -1,0 +1,61 @@
+# A-VM test suite with two VMs: the client is tested against a real server,
+# also when the network drops and when the server loses its power.
+# Check it with: avm test validate examples/client-server/suite.yaml
+schema: 4
+name: client-server
+description: A client in one VM talks to a server in another.
+project:
+  path: .
+  dest: notes
+  exclude: [suite.yaml, README.md]
+targets:
+  - template: deb
+    name: debian
+helpers:
+  - name: server
+    template: deb
+setup:
+  - name: install the server
+    on: server
+    # As a service it goes on running after the step, and starts by itself.
+    # `sync` writes the installation to the disk before the power goes.
+    script: |
+      sudo cp notes.service /etc/systemd/system/
+      sudo systemctl enable --now notes
+      sync
+steps:
+  - name: add a note
+    run: [python3, client.py, add, buy milk]
+  - name: the server has it
+    run: [python3, client.py, list]
+    expect:
+      stdout:
+        contains: [buy milk]
+
+  - name: the network drops
+    on: server
+    network: cut
+  - name: the client gives up and says why
+    run: [python3, client.py, list]
+    expect:
+      exit_code: 1
+      stderr:
+        contains: [no answer from]
+  - name: the network is back
+    on: server
+    network: restore
+
+  - name: the server loses its power
+    on: server
+    power: cut
+  - name: it starts again
+    on: server
+    power: restore
+  - name: the note is still there
+    run: [python3, client.py, list]
+    expect:
+      stdout:
+        contains: [buy milk]
+artifacts:
+  - path: notes/notes.txt
+    on: server

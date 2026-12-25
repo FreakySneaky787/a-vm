@@ -11,7 +11,7 @@
 //! `runs/<id>/logs/<target>/<step>.{stdout,stderr}`, artifacts to
 //! `runs/<id>/artifacts/<target>/`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,16 +25,20 @@ use avm_domain::host_resources::free_disk_bytes;
 use avm_domain::{ClientKind, RunMode, RunState, StepResult, TargetState, VmState};
 use avm_storage::{NewRun, NewRunStep, NewRunTarget, RunRecord, StorageError, Store, VmRecord};
 use avm_test_engine::{
-    Command, ExecDone, Fit, InUse, Need, PlannedStep, RunDriver, RunObserver, SerialPattern,
-    StepOutcome, Stream, Upload, fits, plan_target, run_target,
+    Command, ExecDone, Fit, InUse, Need, PlannedArtifact, PlannedStep, RunDriver, RunObserver,
+    SerialPattern, StepOutcome, Stream, Upload, fits, plan_target, run_target,
 };
-use avm_test_spec::{Family, Suite};
+use avm_test_spec::{Family, NetworkFault, PowerFault, Suite};
 use serde::{Deserialize, Serialize};
 
+mod screen;
+
 use crate::Caller;
+use crate::excerpts::Excerpts;
 use crate::exec::{ExecEvent, ExecOutcome, ExecShell, GuestExec, OutputStream};
 use crate::model::ShutdownVm;
-use crate::runs::safe_component;
+use crate::reports::{pictures, target_dir};
+use crate::runs::{artifact_name, safe_component};
 use crate::transfer::{DEFAULT_TRANSFER_TIMEOUT_SECS, GuestDownload, GuestUpload, discard_partial};
 use crate::{Actor, Controller, ControllerError, Live, Result, ValidateSuite};
 
@@ -52,8 +56,6 @@ const LIVE_OFF_SECS: u32 = if cfg!(test) { 2 } else { STOP_TIMEOUT_SECS };
 const READY_SLICE_SECS: u64 = 10;
 /// How often a serial wait reads the VM's serial log.
 const SERIAL_POLL: Duration = Duration::from_millis(500);
-/// Between two screenshots of a `when_still` wait.
-const STILL_EVERY: Duration = Duration::from_secs(2);
 /// Between two keys of a `keys` step.
 const KEY_PAUSE: Duration = Duration::from_millis(100);
 /// Time for one `files` check in the guest.
@@ -100,6 +102,9 @@ pub struct RunStepView {
     /// The step's checks: exit code, output and files (ADR-0023).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<AssertionView>,
+    /// The helper it ran on (ADR-0041); absent for the target's own VM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
 }
 
 /// One check of a step.
@@ -131,7 +136,27 @@ pub struct RunTargetView {
     pub started_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<i64>,
+    /// Its further VMs (ADR-0041).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<RunHelperView>,
     pub steps: Vec<RunStepView>,
+    /// The pictures that its steps kept, relative to the run's `dir`, once
+    /// the run has ended. The list of runs does without.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
+}
+
+/// A further VM of a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunHelperView {
+    pub name: String,
+    pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_name: Option<String>,
 }
 
 /// A test run (`test.show`, `test.runs`).
@@ -157,11 +182,13 @@ pub struct RunView {
     pub finished_ms: Option<i64>,
     /// Where the run's logs and artifacts are.
     pub dir: PathBuf,
-    /// `report.json` and `junit.xml`, once the run has ended.
+    /// `report.json`, `junit.xml` and `report.html`, once the run has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub junit: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<PathBuf>,
     pub targets: Vec<RunTargetView>,
 }
 
@@ -184,6 +211,9 @@ pub enum RunEvent {
         step: u32,
         name: String,
         phase: &'static str,
+        /// The helper it runs on (ADR-0041).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
     },
     Output {
         run_id: String,
@@ -287,6 +317,7 @@ pub(crate) fn step_view(s: avm_storage::RunStepRecord) -> RunStepView {
         message: Option<String>,
         #[serde(default)]
         assertions: Vec<AssertionView>,
+        on: Option<String>,
     }
     let details: Details = s
         .details_json
@@ -302,6 +333,7 @@ pub(crate) fn step_view(s: avm_storage::RunStepRecord) -> RunStepView {
         seconds: details.seconds,
         message: details.message,
         assertions: details.assertions,
+        on: details.on,
     }
 }
 
@@ -325,13 +357,14 @@ impl Controller {
             Some(reference) => Some(self.persistent_vm(reference, req.preserve)?),
             None => None,
         };
-        let (check, suite) = self.check_suite_on(
+        let checked = self.check_suite_on(
             client,
             &validate,
             persistent.as_ref().map(|p| p.1),
             &req.targets,
             &req.templates,
         )?;
+        let (check, suite) = (checked.check, checked.suite);
         let ceilings = self.ceilings()?;
         let mut store = self.store();
         let recorded = self.audited(&mut store, client, "test.run", None, |store| {
@@ -358,6 +391,39 @@ impl Controller {
             let mut targets = Vec::new();
             let mut families = Vec::new();
             let mut needs = Vec::new();
+            let resolved = |store: &Store, t: &crate::TargetCheck| {
+                let (Some(id), Some(_)) = (&t.template_id, t.family) else {
+                    return Err(ControllerError::Internal(format!(
+                        "{:?} passed validation without a template",
+                        t.name
+                    )));
+                };
+                store
+                    .template(id)?
+                    .ok_or_else(|| ControllerError::NotFound(format!("template {id} vanished")))
+            };
+            let mut helpers = Vec::new();
+            // Every target gets VMs of its own for the helpers, too.
+            let mut helpers_need = Need::default();
+            // What a VM needs: the suite's word, else its template's.
+            let need_of = |size: avm_test_spec::VmSize, config: &avm_domain::VmConfig| Need {
+                vcpus: size.vcpus.unwrap_or(config.vcpus),
+                ram_bytes: u64::from(size.memory_mib.unwrap_or(config.memory_mib)) << 20,
+            };
+            for h in &check.helpers {
+                let template = resolved(store, h)?;
+                let need = need_of(suite.size("", Some(&h.name)), &template.config);
+                helpers_need.vcpus += need.vcpus;
+                helpers_need.ram_bytes += need.ram_bytes;
+                helpers.push(avm_storage::RunHelper {
+                    name: h.name.clone(),
+                    template_ref: h.template.clone(),
+                    template_id: Some(template.id),
+                    template_sha512: template.disk_sha512,
+                    vm_id: None,
+                    vm_name: None,
+                });
+            }
             if let Some((vm, family)) = &persistent {
                 if check.targets.len() != 1 {
                     return Err(ControllerError::invalid(format!(
@@ -381,33 +447,28 @@ impl Controller {
                     template_sha512: None,
                     vm_id: Some(vm.id.clone()),
                     vm_name: Some(vm.config.name.clone()),
+                    helpers: Vec::new(),
                 });
                 families.push(*family);
                 // The VM already runs; the job needs nothing more.
                 needs.push(Need::default());
             }
             for t in check.targets.iter().filter(|_| persistent.is_none()) {
-                let (Some(id), Some(family)) = (&t.template_id, t.family) else {
-                    return Err(ControllerError::Internal(format!(
-                        "target {:?} passed validation without a template",
-                        t.name
-                    )));
-                };
-                let template = store
-                    .template(id)?
-                    .ok_or_else(|| ControllerError::NotFound(format!("template {id} vanished")))?;
+                let template = resolved(store, t)?;
                 targets.push(NewRunTarget {
                     name: t.name.clone(),
                     template_ref: t.template.clone(),
-                    template_id: Some(id.clone()),
+                    template_id: Some(template.id.clone()),
                     template_sha512: template.disk_sha512.clone(),
                     vm_id: None,
                     vm_name: None,
+                    helpers: helpers.clone(),
                 });
-                families.push(family);
+                families.extend(t.family);
+                let own = need_of(suite.size(&t.name, None), &template.config);
                 let need = Need {
-                    vcpus: template.config.vcpus,
-                    ram_bytes: u64::from(template.config.memory_mib) << 20,
+                    vcpus: own.vcpus + helpers_need.vcpus,
+                    ram_bytes: own.ram_bytes + helpers_need.ram_bytes,
                 };
                 // A target that could never start is refused now, not after
                 // waiting in the queue forever.
@@ -484,9 +545,11 @@ impl Controller {
             client: client.clone(),
             suite,
             families,
+            helper_families: check.helpers.iter().filter_map(|h| h.family).collect(),
             needs,
             persistent: persistent.is_some(),
             project_dir: check.project_dir,
+            excerpts: Arc::new(checked.excerpts),
             preserve: req.preserve,
             dir,
             cancel,
@@ -596,6 +659,11 @@ impl Controller {
             .map_err(|e| ControllerError::Internal(e.to_string()))?;
         let mut targets = Vec::new();
         for t in run.targets {
+            let pictures = if steps && run.state.is_final() {
+                pictures(&dir, &target_dir(t.idx, &t.name))
+            } else {
+                Vec::new()
+            };
             let steps = if steps {
                 store
                     .run_steps(&run.id, t.idx)?
@@ -617,7 +685,19 @@ impl Controller {
                 vm_preserved: t.vm_preserved,
                 started_ms: t.started_ms,
                 finished_ms: t.finished_ms,
+                helpers: t
+                    .helpers
+                    .into_iter()
+                    .map(|h| RunHelperView {
+                        name: h.name,
+                        template: h.template_ref,
+                        template_id: h.template_id,
+                        vm_id: h.vm_id,
+                        vm_name: h.vm_name,
+                    })
+                    .collect(),
                 steps,
+                pictures,
             });
         }
         Ok(RunView {
@@ -636,6 +716,7 @@ impl Controller {
             finished_ms: run.finished_ms,
             report: Some(dir.join(crate::reports::REPORT_JSON)).filter(|p| p.is_file()),
             junit: Some(dir.join(crate::reports::JUNIT_XML)).filter(|p| p.is_file()),
+            html: Some(dir.join(crate::reports::REPORT_HTML)).filter(|p| p.is_file()),
             dir,
             targets,
         })
@@ -819,19 +900,38 @@ impl Controller {
             }
             let mut kept = 0;
             let mut deleted = 0;
+            let mut named = BTreeSet::new();
             let targets = match run.mode {
                 // The user's VM stays as it is.
                 RunMode::Persistent => Vec::new(),
                 RunMode::Ephemeral => store.run(&run.id)?.map(|r| r.targets).unwrap_or_default(),
             };
             for t in targets {
-                let Some(vm_id) = &t.vm_id else { continue };
-                let Some(vm) = store.vm(vm_id)? else { continue };
+                let ids = t.helpers.iter().filter_map(|h| h.vm_id.as_ref());
+                let mut vms = Vec::new();
+                for id in t.vm_id.iter().chain(ids) {
+                    named.insert(id.clone());
+                    vms.extend(store.vm(id)?);
+                }
+                if vms.is_empty() {
+                    continue;
+                }
                 let unsuccessful = matches!(t.state, TargetState::Error | TargetState::Failed);
                 if preserve && unsuccessful {
                     store.set_target_preserved(&run.id, t.idx)?;
-                    kept += 1;
+                    kept += vms.len();
                 } else {
+                    for vm in vms {
+                        self.remove_vm(&mut store, vm, false)?;
+                        deleted += 1;
+                    }
+                }
+            }
+            // One that was being made: no target names it yet.
+            for id in store.vms_of_run(&run.id)? {
+                if !named.contains(&id)
+                    && let Some(vm) = store.vm(&id)?
+                {
                     self.remove_vm(&mut store, vm, false)?;
                     deleted += 1;
                 }
@@ -874,11 +974,16 @@ struct RunWork {
     client: Caller,
     suite: Suite,
     families: Vec<Family>,
-    /// What each target's VM takes, for the scheduler.
+    /// The helpers' families, in the suite's order.
+    helper_families: Vec<Family>,
+    /// What each target's VMs take together, for the scheduler.
     needs: Vec<Need>,
     /// The target runs on the user's VM (persistent mode).
     persistent: bool,
     project_dir: Option<PathBuf>,
+    /// The files with excerpts of the screen, as they were when the run was
+    /// submitted.
+    excerpts: Arc<Excerpts>,
     preserve: bool,
     dir: PathBuf,
     cancel: Arc<AtomicBool>,
@@ -901,10 +1006,11 @@ impl RunWork {
         let plan = plan_target(
             &self.suite,
             self.families[i],
+            &self.helper_families,
             self.project_dir.as_deref(),
             self.preserve && !self.persistent,
         );
-        let dir_name = format!("{idx}-{}", safe_component(&name));
+        let dir_name = target_dir(idx, &name);
         let mut observer = Recorder {
             ctl,
             run_id: &self.run_id,
@@ -945,7 +1051,11 @@ impl RunWork {
             run_id: &self.run_id,
             idx,
             client: &self.client,
-            vm_id: None,
+            helpers: self.suite.helpers.iter().map(|h| h.name.as_str()).collect(),
+            vms: Vec::new(),
+            at: 0,
+            network: None,
+            without_power: BTreeSet::new(),
             persistent: self.persistent,
             artifacts_dir: self.dir.join("artifacts").join(&dir_name),
             cancel: &self.cancel,
@@ -954,6 +1064,8 @@ impl RunWork {
             session: None,
             serial_login: false,
             from_disk: false,
+            has_project: plan.upload.is_some(),
+            excerpts: Arc::clone(&self.excerpts),
         };
         let outcome = run_target(&plan, &mut driver, &mut observer);
         if let Some(session) = driver.session.take() {
@@ -1046,6 +1158,7 @@ impl RunWork {
                     .unwrap_or_default()
             )),
         );
+        ctl.tidy_runs();
         ctl.live.publish_run(
             &self.run_id,
             &RunEvent::Finished {
@@ -1059,13 +1172,25 @@ impl RunWork {
     }
 }
 
+/// The `project_sha256` of a target whose suite has no project.
+const NO_PROJECT: &str = "none";
+
 /// The engine's view of one target's VM and guest.
 struct TargetDriver<'a> {
     ctl: &'a Controller,
     run_id: &'a str,
     idx: u32,
     client: &'a Caller,
-    vm_id: Option<String>,
+    /// The names of the helpers, and the target's VMs: its own, then those
+    /// of the helpers (ADR-0041).
+    helpers: Vec<&'a str>,
+    vms: Vec<String>,
+    /// The place in `vms` of the one that is being worked on.
+    at: usize,
+    /// Connects the VMs while they run; only with helpers.
+    network: Option<avm_vm::switch::Switch>,
+    /// The places in `vms` of those whose power the suite has cut.
+    without_power: BTreeSet<usize>,
     /// Persistent mode: the VM is the user's; it is used, never created,
     /// started, stopped or deleted.
     persistent: bool,
@@ -1081,6 +1206,9 @@ struct TargetDriver<'a> {
     serial_login: bool,
     /// An ISO target that a `boot: disk` step started from its disk.
     from_disk: bool,
+    /// The suite has a project, whose digest is known once it is uploaded.
+    has_project: bool,
+    excerpts: Arc<Excerpts>,
 }
 
 impl TargetDriver<'_> {
@@ -1092,14 +1220,16 @@ impl TargetDriver<'_> {
         rx.recv_timeout(crate::lifecycle::COMMAND_TIMEOUT).ok()
     }
 
-    /// Fails a wait once the live ISO rebooted since `boot`. A system
-    /// started from the disk has no session to lose and may reboot.
+    /// Fails a wait once the live ISO rebooted since `boot`. A system on a
+    /// disk has no session to lose and may reboot.
     fn rebooted_since(&self, boot: Option<u32>) -> Option<String> {
         if self.from_disk {
             return None;
         }
         match (boot, self.boots()) {
-            (Some(was), Some(now)) if now != was => Some(crate::serialshell::REBOOTED.to_owned()),
+            (Some(was), Some(now)) if now != was && matches!(self.live_iso(), Ok(Some(_))) => {
+                Some(crate::serialshell::REBOOTED.to_owned())
+            }
             _ => None,
         }
     }
@@ -1327,9 +1457,152 @@ impl TargetDriver<'_> {
     }
 
     fn vm(&self) -> std::result::Result<&str, String> {
-        self.vm_id
-            .as_deref()
+        self.vms
+            .get(self.at)
+            .map(String::as_str)
             .ok_or_else(|| "the target has no VM".to_owned())
+    }
+
+    /// Turns to the VM of a step or an artifact.
+    fn turn_to(&mut self, on: Option<&str>) -> std::result::Result<(), String> {
+        self.at = match on {
+            None => 0,
+            Some(name) => {
+                1 + self
+                    .helpers
+                    .iter()
+                    .position(|h| *h == name)
+                    .ok_or_else(|| format!("the target has no helper {name:?}"))?
+            }
+        };
+        Ok(())
+    }
+
+    /// Does the same to every VM of the target. A failure says which one it
+    /// was; `all` goes on to the others after one.
+    fn each_vm(
+        &mut self,
+        all: bool,
+        mut act: impl FnMut(&mut Self) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        let mut result = Ok(());
+        for at in 0..self.vms.len() {
+            self.at = at;
+            if let Err(e) = act(self) {
+                result = result.and(Err(self.of_vm(at, e)));
+                if !all {
+                    break;
+                }
+            }
+        }
+        self.at = 0;
+        result
+    }
+
+    /// `why` with the helper it is about.
+    fn of_vm(&self, at: usize, why: String) -> String {
+        match at.checked_sub(1).and_then(|h| self.helpers.get(h)) {
+            Some(name) => format!("helper {name:?}: {why}"),
+            None => why,
+        }
+    }
+
+    /// The port of the current VM on the test network, if there is one.
+    fn test_port(&self) -> Option<u8> {
+        (!self.helpers.is_empty()).then(|| u8::try_from(self.at).unwrap_or(u8::MAX))
+    }
+
+    /// Windows guests have no cloud-init: they get their address on the
+    /// test network once they can be reached.
+    fn join_network(&self, timeout_secs: u32) -> std::result::Result<(), String> {
+        let Some(port) = self.test_port() else {
+            return Ok(());
+        };
+        if !self.vm_is_windows()? {
+            return Ok(());
+        }
+        let helpers = self
+            .ctl
+            .store()
+            .run(self.run_id)
+            .map_err(|e| e.to_string())?
+            .and_then(|r| r.targets.into_iter().find(|t| t.idx == self.idx))
+            .ok_or("the run's target vanished")?
+            .helpers;
+        let script = crate::runs::test_network(port, &helpers).windows_script();
+        self.set_up(script, ExecShell::Powershell, timeout_secs)
+            .map_err(|e| format!("it did not join the test network; {e}"))
+    }
+
+    /// Runs a script of A-VM's own in the current VM.
+    fn set_up(
+        &self,
+        script: String,
+        shell: ExecShell,
+        timeout_secs: u32,
+    ) -> std::result::Result<(), String> {
+        let req = GuestExec {
+            vm: self.vm()?.to_owned(),
+            program: script,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_secs: Some(timeout_secs.min(SET_UP_TIMEOUT_SECS)),
+            stream: true,
+            shell: Some(shell),
+        };
+        let cancel = self.cancel;
+        let mut printed = Vec::new();
+        let done = self
+            .ctl
+            .exec_guest_as(self.client, self.actor(), &req, &mut |event| {
+                if let ExecEvent::Output { data, .. } = event
+                    && printed.len() < MAX_SET_UP_OUTPUT
+                {
+                    printed.extend_from_slice(data);
+                }
+                !cancel.load(Ordering::SeqCst)
+            })
+            .map_err(|e| e.to_string())?;
+        if (done.outcome, done.exit_code) == (ExecOutcome::Exited, Some(0)) {
+            return Ok(());
+        }
+        // The script's output is in the guest's own words.
+        Err(format!(
+            "in the guest: {}",
+            String::from_utf8_lossy(&printed).trim()
+        ))
+    }
+
+    /// Refuses what needs a VM whose power the suite has cut.
+    fn has_power(&self) -> std::result::Result<(), String> {
+        if self.without_power.contains(&self.at) {
+            return Err(
+                "the VM is stopped, its power was cut; `power: restore` starts it again".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// What the helpers are made of, for the report and the history.
+    fn helpers_environment(&self) -> serde_json::Map<String, serde_json::Value> {
+        let records = match self.ctl.store().run(self.run_id) {
+            Ok(Some(run)) => run.targets,
+            _ => return serde_json::Map::new(),
+        };
+        let target = records.into_iter().find(|t| t.idx == self.idx);
+        let mut out = serde_json::Map::new();
+        for h in target.map(|t| t.helpers).unwrap_or_default() {
+            let mut env = serde_json::Map::new();
+            if let Some(sha512) = &h.template_sha512 {
+                env.insert("template_sha512".into(), sha512.clone().into());
+            }
+            if let Some(v) = h.vm_id.and_then(|vm| self.ctl.show_vm(&vm).ok()) {
+                env.extend(vm_environment(&v.config));
+            }
+            out.insert(h.name, env.into());
+        }
+        out
     }
 
     fn vm_state(&self) -> std::result::Result<VmState, String> {
@@ -1346,13 +1619,7 @@ impl TargetDriver<'_> {
         let mut env = serde_json::Map::new();
         if let Ok(v) = self.ctl.show_vm(vm) {
             let c = &v.config;
-            env.insert("guest_os".into(), c.guest_os.as_str().into());
-            env.insert(
-                "firmware".into(),
-                serde_json::to_value(c.firmware).unwrap_or_default(),
-            );
-            env.insert("vcpus".into(), c.vcpus.into());
-            env.insert("memory_mib".into(), c.memory_mib.into());
+            env.extend(vm_environment(c));
             if let Some(live) = &c.live_iso {
                 env.insert("iso_sha256".into(), live.iso_sha256.clone().into());
             }
@@ -1366,6 +1633,16 @@ impl TargetDriver<'_> {
         }
         if let Ok(h) = self.ctl.backend.host() {
             env.insert("accelerator".into(), h.accelerator.as_str().into());
+        }
+        if !self.has_project {
+            env.insert("project_sha256".into(), NO_PROJECT.into());
+        }
+        if let Some(digest) = self.excerpts.digest() {
+            env.insert("pictures_sha256".into(), digest.into());
+        }
+        let helpers = self.helpers_environment();
+        if !helpers.is_empty() {
+            env.insert("helpers".into(), helpers.into());
         }
         let json = serde_json::Value::Object(env).to_string();
         if let Err(e) = self
@@ -1479,25 +1756,38 @@ impl TargetDriver<'_> {
         .map_err(|e| e.to_string())
     }
 
-    /// Keeps the screen as `file` with the target's artifacts, for a wait
-    /// that failed; the file name, or `None` without a screen.
-    fn keep_failure_screen(&self, file: &str) -> Option<String> {
-        std::fs::create_dir_all(&self.artifacts_dir).ok()?;
-        let path = self.artifacts_dir.join(file);
+    /// The file for a picture among the target's artifacts. A second one of
+    /// the same name gets a number and leaves the first as it is.
+    fn picture_file(&self, name: &str) -> std::io::Result<String> {
+        std::fs::create_dir_all(&self.artifacts_dir)?;
+        let free = |file: &String| !self.artifacts_dir.join(file).exists();
+        let first = format!("screenshot-{name}.png");
+        if free(&first) {
+            return Ok(first);
+        }
+        let mut more = (2..).map(|n: u32| format!("screenshot-{name}-{n}.png"));
+        Ok(more.find(free).expect("some number is free"))
+    }
+
+    /// Keeps the screen as a picture `name` with the target's artifacts, for
+    /// a wait that failed; the file name, or `None` without a screen.
+    fn keep_failure_screen(&self, name: &str) -> Option<String> {
+        let file = self.picture_file(name).ok()?;
+        let path = self.artifacts_dir.join(&file);
         self.screendump(&path).ok()?;
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.artifact_bytes.fetch_add(bytes, Ordering::SeqCst);
-        Some(file.to_owned())
+        Some(file)
     }
 
-    /// A step's wait timed out: keeps the screen and says where, in the
-    /// step's output.
-    fn timed_out_on_vm(&self, step: &str, output: &mut dyn FnMut(Stream, &[u8])) {
-        let file = format!("screenshot-failure-{}.png", safe_component(step));
-        if let Some(f) = self.keep_failure_screen(&file) {
+    /// A step failed: keeps the screen and says where, in the step's output.
+    fn keep_picture_of(&self, step: &str, timed_out: bool, output: &mut dyn FnMut(Stream, &[u8])) {
+        let name = format!("failure-{}", safe_component(step));
+        if let Some(f) = self.keep_failure_screen(&name) {
+            let when = if timed_out { "timeout" } else { "failure" };
             output(
                 Stream::Stdout,
-                format!("A-VM: the screen at the timeout is {f} with the artifacts\n").as_bytes(),
+                format!("A-VM: the screen at the {when} is {f} with the artifacts\n").as_bytes(),
             );
         }
     }
@@ -1618,7 +1908,7 @@ impl TargetDriver<'_> {
         self.from_disk = true;
         self.serial_login = false;
         self.ctl
-            .start_vm_as(self.client, self.actor(), &vm)
+            .start_vm_as(self.client, self.actor(), &vm, None)
             .map_err(|e| format!("starting the VM from its disk: {e}"))?;
         output(
             Stream::Stdout,
@@ -1627,8 +1917,8 @@ impl TargetDriver<'_> {
         Ok(done(Some(0)))
     }
 
-    /// Runs a step that acts on the VM, not in the guest: serial waits,
-    /// screenshots, keys and the start from the disk.
+    /// Runs a step that passes or fails by itself: serial waits, faults, the
+    /// start from the disk, and what `screen.rs` has.
     fn exec_on_vm(
         &mut self,
         step: &PlannedStep,
@@ -1674,84 +1964,63 @@ impl TargetDriver<'_> {
                         return Err(why);
                     }
                     if Instant::now() >= deadline {
-                        self.timed_out_on_vm(&step.name, output);
+                        self.keep_picture_of(&step.name, true, output);
                         return Ok(done(None, true));
                     }
                     std::thread::sleep(SERIAL_POLL.min(deadline - Instant::now()));
                 }
             }
-            Command::Screenshot { name } => {
-                std::fs::create_dir_all(&self.artifacts_dir)
-                    .map_err(|e| format!("cannot create {}: {e}", self.artifacts_dir.display()))?;
-                let path = self
-                    .artifacts_dir
-                    .join(format!("screenshot-{}.png", safe_component(name)));
-                self.screendump(&path)?;
-                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let total = self.artifact_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
-                if total > self.max_artifact_bytes {
-                    return Err(format!(
-                        "the run's artifacts are larger than max_artifact_bytes ({})",
-                        avm_domain::format_size(self.max_artifact_bytes)
-                    ));
-                }
-                Ok(done(Some(0), false))
-            }
-            Command::Keys { keys, when_still } => {
-                if *when_still {
-                    // In the VM's run directory, never with the artifacts.
-                    let shot = self
-                        .ctl
-                        .run_root
-                        .join("vms")
-                        .join(self.vm()?)
-                        .join("still.png");
-                    let mut last = None;
-                    let boot = self.boots();
-                    loop {
-                        self.screendump(&shot)?;
-                        let fp = std::fs::read(&shot)
-                            .ok()
-                            .map(|png| avm_vm::bootmenu::fingerprint(&png));
-                        if fp.is_some() && fp == last {
-                            break;
-                        }
-                        last = fp;
-                        let next = Instant::now() + STILL_EVERY;
-                        while Instant::now() < next {
-                            if let Some(why) = self
-                                .wait_ends("a still screen")
-                                .or_else(|| self.rebooted_since(boot))
-                            {
-                                let _ = std::fs::remove_file(&shot);
-                                return Err(why);
-                            }
-                            if Instant::now() >= deadline {
-                                let _ = std::fs::remove_file(&shot);
-                                self.timed_out_on_vm(&step.name, output);
-                                return Ok(done(None, true));
-                            }
-                            std::thread::sleep(SERIAL_POLL);
-                        }
-                    }
-                    let _ = std::fs::remove_file(&shot);
-                }
-                let commands = self.vm_commands()?;
-                for (i, key) in keys.iter().enumerate() {
-                    if i > 0 {
-                        std::thread::sleep(KEY_PAUSE);
-                    }
-                    let qcode = key.clone();
-                    avm_vm::supervisor::request(
-                        &commands,
-                        |reply| avm_vm::supervisor::Command::SendKey { qcode, reply },
-                        crate::lifecycle::COMMAND_TIMEOUT,
-                    )
-                    .map_err(|e| format!("pressing {key}: {e}"))?;
-                }
-                Ok(done(Some(0), false))
-            }
+            Command::Screenshot { .. }
+            | Command::Keys { .. }
+            | Command::Input { .. }
+            | Command::Shows { .. }
+            | Command::Login
+            | Command::Open { .. } => self.exec_on_screen(step, timeout_secs, output),
             Command::BootDisk => self.boot_from_disk(timeout_secs, output),
+            Command::Network(fault) => {
+                let network = self
+                    .network
+                    .as_ref()
+                    .ok_or("the target has no test network")?;
+                network.set_fault(self.at, link_fault(*fault));
+                Ok(done(Some(0), false))
+            }
+            Command::Power(PowerFault::Cut) => {
+                let vm = self.vm()?.to_owned();
+                self.ctl
+                    .cut_power_as(self.client, self.actor(), &vm)
+                    .map_err(|e| e.to_string())?;
+                while self.vm_state()?.is_active() {
+                    if Instant::now() >= deadline {
+                        return Ok(done(None, true));
+                    }
+                    std::thread::sleep(SERIAL_POLL);
+                }
+                self.without_power.insert(self.at);
+                Ok(done(Some(0), false))
+            }
+            Command::Power(PowerFault::Restore) => {
+                self.ctl
+                    .start_vm_as(self.client, self.actor(), self.vm()?, self.test_port())
+                    .map_err(|e| e.to_string())?;
+                self.without_power.remove(&self.at);
+                if let Err(e) = self.wait_one_ready(timeout_secs) {
+                    if self.is_cancelled() {
+                        return Err(e);
+                    }
+                    // Whether it comes back is what the step tests.
+                    let ended = !self.vm_state()?.is_active();
+                    let what = if ended {
+                        "the VM did not start again: "
+                    } else {
+                        ""
+                    };
+                    output(Stream::Stderr, format!("A-VM: {what}{e}\n").as_bytes());
+                    return Ok(done(ended.then_some(1), !ended));
+                }
+                self.join_network(seconds_left(deadline))?;
+                Ok(done(Some(0), false))
+            }
             other => Err(format!("not a step on the VM: {other:?}")),
         }
     }
@@ -1768,58 +2037,9 @@ impl TargetDriver<'_> {
             avm_domain::GuestOs::Windows10 | avm_domain::GuestOs::Windows11
         ))
     }
-}
-
-/// Why nothing more runs in the guest after its shell broke. What broke it
-/// was that command's own error.
-const SESSION_LOST: &str = "the login on the serial console was lost";
-
-impl RunDriver for TargetDriver<'_> {
-    fn create_vm(&mut self) -> std::result::Result<(), String> {
-        if self.persistent {
-            let store = self.ctl.store();
-            let target = store
-                .run(self.run_id)
-                .map_err(|e| e.to_string())?
-                .and_then(|r| r.targets.into_iter().find(|t| t.idx == self.idx))
-                .ok_or("the run's target vanished")?;
-            let vm_id = target.vm_id.ok_or("the VM was deleted")?;
-            let vm = store
-                .vm(&vm_id)
-                .map_err(|e| e.to_string())?
-                .ok_or("the VM was deleted")?;
-            if vm.state != VmState::Running {
-                return Err(format!(
-                    "VM {:?} is {}; a run on an existing VM needs it running",
-                    vm.config.name, vm.state
-                ));
-            }
-            self.vm_id = Some(vm_id);
-            return Ok(());
-        }
-        let vm = self
-            .ctl
-            .create_run_vm(self.client, self.run_id, self.idx)
-            .map_err(|e| e.to_string())?;
-        self.vm_id = Some(vm.id);
-        Ok(())
-    }
-
-    fn start_vm(&mut self) -> std::result::Result<(), String> {
-        let vm = self.vm()?.to_owned();
-        if self.persistent {
-            self.record_environment(&vm);
-            return Ok(());
-        }
-        self.ctl
-            .start_vm_as(self.client, self.actor(), &vm)
-            .map_err(|e| e.to_string())?;
-        self.record_environment(&vm);
-        Ok(())
-    }
 
     /// Waits in short slices, so that a cancel is seen within seconds.
-    fn wait_ready(&mut self, timeout_secs: u32) -> std::result::Result<(), String> {
+    fn wait_one_ready(&mut self, timeout_secs: u32) -> std::result::Result<(), String> {
         let vm = self.vm()?.to_owned();
         if let Some(live) = self.live_iso()? {
             // Readiness of a live ISO needs a still screen for some seconds
@@ -1836,7 +2056,7 @@ impl RunDriver for TargetDriver<'_> {
                 .map_err(|e| {
                     let mut message = e.to_string();
                     if !cancel.load(Ordering::SeqCst)
-                        && let Some(f) = self.keep_failure_screen("screenshot-not-ready.png")
+                        && let Some(f) = self.keep_failure_screen("not-ready")
                     {
                         message.push_str(&format!(" (the screen is {f} with the artifacts)"));
                     }
@@ -1873,7 +2093,11 @@ impl RunDriver for TargetDriver<'_> {
         }
     }
 
-    fn upload(&mut self, upload: &Upload, timeout_secs: u32) -> std::result::Result<(), String> {
+    fn upload_to_one(
+        &mut self,
+        upload: &Upload,
+        timeout_secs: u32,
+    ) -> std::result::Result<(), String> {
         let req = GuestUpload {
             vm: self.vm()?.to_owned(),
             source: upload.source.clone(),
@@ -1881,21 +2105,206 @@ impl RunDriver for TargetDriver<'_> {
             exclude: upload.exclude.clone(),
             timeout_secs: Some(timeout_secs.min(DEFAULT_TRANSFER_TIMEOUT_SECS)),
         };
-        if self.serial_login {
-            return self
-                .transfer_in_session(|ctl, client, session, vm, go| {
-                    ctl.upload_over_serial(client, session, vm, &req, go)
-                })?
-                .map(|_| ())
-                .map_err(|e| e.to_string());
+        let sent = if self.serial_login {
+            self.transfer_in_session(|ctl, client, session, vm, go| {
+                ctl.upload_over_serial(client, session, vm, &req, go)
+            })?
+        } else {
+            let cancel = self.cancel;
+            self.ctl
+                .upload_as(self.client, self.actor(), &req, &mut |_| {
+                    !cancel.load(Ordering::SeqCst)
+                })
         }
-        let cancel = self.cancel;
-        self.ctl
-            .upload_as(self.client, self.actor(), &req, &mut |_| {
-                !cancel.load(Ordering::SeqCst)
-            })
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        // Only the history needs it: without it, this run is not compared.
+        if let Some(sha256) = &sent.content_sha256
+            && let Err(e) = self
+                .ctl
+                .store()
+                .set_target_project(self.run_id, self.idx, sha256)
+        {
+            eprintln!("avm-controller: {e}");
+        }
+        Ok(())
+    }
+
+    fn stop_one(&mut self, keep: bool) -> std::result::Result<(), String> {
+        if !self.vm_state()?.is_active() {
+            self.keep_serial_log();
+            return Ok(());
+        }
+        let vm = self.vm()?.to_owned();
+        if !keep {
+            // Deleted next: the guest need not shut down.
+            if let Err(e) = self.ctl.force_stop_vm_as(self.client, self.actor(), &vm)
+                && self.vm_state()?.is_active()
+            {
+                return Err(e.to_string());
+            }
+        } else {
+            self.power_off(&vm)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(u64::from(STOP_TIMEOUT_SECS) + 30);
+        while self.vm_state()?.is_active() {
+            if Instant::now() > deadline {
+                return Err("the VM did not stop".into());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        self.keep_serial_log();
+        Ok(())
+    }
+
+    fn delete_one(&mut self) -> std::result::Result<(), String> {
+        let vm = self.vm()?.to_owned();
+        let deleted = self
+            .ctl
+            .delete_run_vm(self.client, self.run_id, &vm)
+            .map_err(|e| e.to_string())?;
+        if !deleted.leftover_files.is_empty() {
+            return Err(format!(
+                "{} file(s) were left behind",
+                deleted.leftover_files.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The suite's words for the switch.
+fn link_fault(fault: NetworkFault) -> avm_vm::switch::Fault {
+    match fault {
+        NetworkFault::Cut => avm_vm::switch::Fault::Cut,
+        NetworkFault::Restore => avm_vm::switch::Fault::None,
+        NetworkFault::Slow {
+            delay_ms,
+            loss_percent,
+        } => avm_vm::switch::Fault::Slow {
+            delay: Duration::from_millis(delay_ms.into()),
+            // The suite's check allows less than 100.
+            loss_percent: u8::try_from(loss_percent).unwrap_or(99),
+        },
+    }
+}
+
+/// What a VM looks like to its guest.
+fn vm_environment(c: &avm_domain::VmConfig) -> serde_json::Map<String, serde_json::Value> {
+    let mut env = serde_json::Map::new();
+    env.insert("guest_os".into(), c.guest_os.as_str().into());
+    env.insert(
+        "firmware".into(),
+        serde_json::to_value(c.firmware).unwrap_or_default(),
+    );
+    env.insert("vcpus".into(), c.vcpus.into());
+    env.insert("memory_mib".into(), c.memory_mib.into());
+    env
+}
+
+/// How long a script of A-VM's own may take in a guest.
+const SET_UP_TIMEOUT_SECS: u32 = 180;
+/// What it printed that goes into the error, in bytes.
+const MAX_SET_UP_OUTPUT: usize = 2 << 10;
+
+/// The whole seconds until `deadline`, at least one.
+fn seconds_left(deadline: Instant) -> u32 {
+    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+    u32::try_from(left).unwrap_or(u32::MAX).max(1)
+}
+
+/// Why nothing more runs in the guest after its shell broke. What broke it
+/// was that command's own error.
+const SESSION_LOST: &str = "the login on the serial console was lost";
+
+impl RunDriver for TargetDriver<'_> {
+    fn create_vm(&mut self) -> std::result::Result<(), String> {
+        if self.persistent {
+            let store = self.ctl.store();
+            let target = store
+                .run(self.run_id)
+                .map_err(|e| e.to_string())?
+                .and_then(|r| r.targets.into_iter().find(|t| t.idx == self.idx))
+                .ok_or("the run's target vanished")?;
+            let vm_id = target.vm_id.ok_or("the VM was deleted")?;
+            let vm = store
+                .vm(&vm_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("the VM was deleted")?;
+            if vm.state != VmState::Running {
+                return Err(format!(
+                    "VM {:?} is {}; a run on an existing VM needs it running",
+                    vm.config.name, vm.state
+                ));
+            }
+            self.vms = vec![vm_id];
+            return Ok(());
+        }
+        for at in 0..=self.helpers.len() {
+            let helper = at.checked_sub(1).map(|h| h as u32);
+            let made = self
+                .ctl
+                .create_run_vm(self.client, self.run_id, self.idx, helper);
+            match made {
+                Ok(vm) => self.vms.push(vm.id),
+                Err(e) => {
+                    // The engine cleans up only after a whole target.
+                    let _ = self.each_vm(true, Self::delete_one);
+                    self.vms.clear();
+                    return Err(self.of_vm(at, e.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_vm(&mut self) -> std::result::Result<(), String> {
+        let vm = self.vm()?.to_owned();
+        if self.persistent {
+            self.record_environment(&vm);
+            return Ok(());
+        }
+        if !self.helpers.is_empty() {
+            let network = avm_vm::switch::Switch::default();
+            for vm in &self.vms {
+                network.plug(avm_vm::switch::socket(&self.ctl.vm_run_dir(vm)));
+            }
+            self.network = Some(network);
+        }
+        self.each_vm(false, |d| {
+            d.ctl
+                .start_vm_as(d.client, d.actor(), d.vm()?, d.test_port())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })?;
+        self.record_environment(&vm);
+        Ok(())
+    }
+
+    fn wait_ready(&mut self, timeout_secs: u32) -> std::result::Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.into());
+        self.each_vm(false, |d| {
+            d.wait_one_ready(seconds_left(deadline))?;
+            d.join_network(seconds_left(deadline))
+        })
+    }
+
+    fn upload(&mut self, upload: &Upload, timeout_secs: u32) -> std::result::Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.into());
+        self.each_vm(false, |d| d.upload_to_one(upload, seconds_left(deadline)))
+    }
+
+    fn flush(&mut self, timeout_secs: u32) -> std::result::Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.into());
+        self.each_vm(false, |d| {
+            let (script, shell) = if d.vm_is_windows()? {
+                let script = "Write-VolumeCache -DriveLetter $env:SystemDrive[0]";
+                (script, ExecShell::Powershell)
+            } else {
+                ("sync", ExecShell::Sh)
+            };
+            d.set_up(script.to_owned(), shell, seconds_left(deadline))
+                .map_err(|e| format!("it did not write its disk; {e}"))
+        })
     }
 
     fn exec(
@@ -1904,6 +2313,10 @@ impl RunDriver for TargetDriver<'_> {
         timeout_secs: u32,
         output: &mut dyn FnMut(Stream, &[u8]),
     ) -> std::result::Result<ExecDone, String> {
+        self.turn_to(step.on.as_deref())?;
+        if !matches!(step.command, Command::Power(_) | Command::Network(_)) {
+            self.has_power()?;
+        }
         if !step.command.runs_in_guest() {
             return self.exec_on_vm(step, timeout_secs, output);
         }
@@ -1940,6 +2353,7 @@ impl RunDriver for TargetDriver<'_> {
     }
 
     fn file_exists(&mut self, step: &PlannedStep, path: &str) -> std::result::Result<bool, String> {
+        self.turn_to(step.on.as_deref())?;
         if self.serial_login {
             let cmd = avm_guest::serialshell::ShellCommand {
                 argv: Some(vec!["test".into(), "-e".into(), path.into()]),
@@ -1990,21 +2404,22 @@ impl RunDriver for TargetDriver<'_> {
     fn download(
         &mut self,
         index: usize,
-        path: &str,
+        artifact: &PlannedArtifact,
         timeout_secs: u32,
     ) -> std::result::Result<(), String> {
+        self.turn_to(artifact.on.as_deref())?;
+        self.has_power()?;
+        let path = artifact.path.as_str();
         std::fs::create_dir_all(&self.artifacts_dir)
             .map_err(|e| format!("{}: {e}", self.artifacts_dir.display()))?;
-        let base = path
-            .rsplit(['/', '\\'])
-            .find(|c| !c.is_empty())
-            .unwrap_or("artifact");
+        let name = artifact_name(path);
         let req = GuestDownload {
             vm: self.vm()?.to_owned(),
             source: path.to_owned(),
-            dest: self
-                .artifacts_dir
-                .join(format!("{index}-{}", safe_component(base))),
+            dest: self.artifacts_dir.join(match &artifact.on {
+                None => format!("{index}-{name}"),
+                Some(on) => format!("{index}-{on}-{name}"),
+            }),
             force: false,
             timeout_secs: Some(timeout_secs.min(DEFAULT_TRANSFER_TIMEOUT_SECS)),
         };
@@ -2053,48 +2468,16 @@ impl RunDriver for TargetDriver<'_> {
         if self.persistent {
             return Ok(());
         }
-        if !self.vm_state()?.is_active() {
-            self.keep_serial_log();
-            return Ok(());
-        }
-        let vm = self.vm()?.to_owned();
-        if !keep {
-            // Deleted next: the guest need not shut down.
-            if let Err(e) = self.ctl.force_stop_vm_as(self.client, self.actor(), &vm)
-                && self.vm_state()?.is_active()
-            {
-                return Err(e.to_string());
-            }
-        } else {
-            self.power_off(&vm)?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(u64::from(STOP_TIMEOUT_SECS) + 30);
-        while self.vm_state()?.is_active() {
-            if Instant::now() > deadline {
-                return Err("the VM did not stop".into());
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        self.keep_serial_log();
-        Ok(())
+        let stopped = self.each_vm(true, |d| d.stop_one(keep));
+        self.network = None;
+        stopped
     }
 
     fn delete_vm(&mut self) -> std::result::Result<(), String> {
         if self.persistent {
             return Ok(());
         }
-        let vm = self.vm()?.to_owned();
-        let deleted = self
-            .ctl
-            .delete_run_vm(self.client, self.run_id, &vm)
-            .map_err(|e| e.to_string())?;
-        if !deleted.leftover_files.is_empty() {
-            return Err(format!(
-                "{} file(s) were left behind",
-                deleted.leftover_files.len()
-            ));
-        }
-        Ok(())
+        self.each_vm(true, Self::delete_one)
     }
 
     fn keep_vm(&mut self) -> std::result::Result<(), String> {
@@ -2193,6 +2576,7 @@ impl RunObserver for Recorder<'_> {
             step: index as u32,
             name: step.name.clone(),
             phase: step.phase.as_str(),
+            on: step.on.clone(),
         });
     }
 
@@ -2232,6 +2616,7 @@ impl RunObserver for Recorder<'_> {
             "seconds": outcome.seconds,
             "message": outcome.message,
             "assertions": assertions,
+            "on": step.on,
         });
         let record = NewRunStep {
             idx: index as u32,

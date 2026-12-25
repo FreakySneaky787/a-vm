@@ -166,8 +166,78 @@ fn runs_the_wordcount_suite_on_a_debian_template() {
         cli.call("vm.list", json!({"all": true})).unwrap(),
         json!([])
     );
+
+    // A file that a step wrote, once with the path it has for the step and
+    // once with the one it has for A-VM.
+    let missed = "schema: 1\nname: missed\ntargets: [{template: deb}]\nproject: {path: .}\n\
+                  steps:\n  - script: 'echo hi > out.txt'\n\
+                  artifacts: [{path: out.txt}, {path: project/out.txt}]\n";
+    let suite = json!({"yaml": missed, "base_dir": example_dir()});
+    let check = cli.call("test.validate", suite.clone()).unwrap();
+    assert_eq!(check["valid"], true, "{check:#}");
+    assert_eq!(check["notes"].as_array().unwrap().len(), 1, "{check:#}");
+    assert_eq!(check["notes"][0]["path"], "artifacts[0].path");
+    let mut suite = suite;
+    suite["wait"] = json!(true);
+    let (r, _) = run(&mut cli, suite);
+    assert_eq!(r["state"], "error", "{r:#}");
+    let error = r["targets"][0]["error"].as_str().unwrap();
+    assert!(error.contains("No such file"), "{error}");
+    assert!(error.contains("\"project/out.txt\""), "{error}");
+    let report = std::fs::read_to_string(r["report"].as_str().unwrap()).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let file = "artifacts/0-deb/1-out.txt";
+    assert_eq!(report["targets"][0]["artifacts"], json!([file]));
+    let file = PathBuf::from(r["dir"].as_str().unwrap()).join(file);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "hi\n");
+
     let runs = cli.call("test.runs", json!({})).unwrap();
-    assert_eq!(runs.as_array().unwrap().len(), 2);
+    assert_eq!(runs.as_array().unwrap().len(), 3);
+}
+
+/// The same files in new VMs: what A-VM records about two such runs must be
+/// the same, or no step is ever called flaky (ADR-0040).
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_IMAGE and the OpenSSH client"]
+fn a_step_that_passes_only_sometimes_is_flaky() {
+    let qemu = env_path("AVM_TEST_QEMU_DIR");
+    let avmd = TestAvmd::start("rfl", Some(&qemu));
+    avmd.without_disk_floor();
+    let mut cli = avmd.client(ClientKind::Cli);
+    build_template(&mut cli);
+
+    // What is below `.git` is sent, but it is not what is tested. So the
+    // test can make a step fail that A-VM must take for the same one.
+    let project = avmd.data_dir().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join("main.c"), "int main;").unwrap();
+    let suite = "schema: 1\nname: sometimes\ntargets: [{template: deb}]\nproject: {path: .}\n\
+                 steps:\n  - run: [grep, good, .git/HEAD]\n  - run: ['true']\n";
+    let mut go = |head: &str| {
+        std::fs::write(project.join(".git/HEAD"), head).unwrap();
+        let params = json!({"yaml": suite, "base_dir": project, "wait": true});
+        run(&mut cli, params).0
+    };
+    let states = [go("good"), go("bad"), go("good")].map(|r| r["state"].clone());
+    assert_eq!(states, ["passed", "failed", "passed"]);
+    std::fs::write(project.join("main.c"), "int mian;").unwrap();
+    let last = {
+        let params = json!({"yaml": suite, "base_dir": project, "wait": true});
+        run(&mut cli, params).0
+    };
+
+    let history = cli
+        .call("test.history", json!({"run": last["id"]}))
+        .unwrap();
+    let step = &history["steps"][0];
+    assert_eq!(step["results"], json!(["pass", "pass", "fail", "pass"]));
+    assert_eq!(
+        step["flaky"],
+        json!({"passed": 2, "not_passed": 1}),
+        "{history:#}"
+    );
+    let html = std::fs::read_to_string(last["html"].as_str().expect("html")).unwrap();
+    assert!(html.contains("flaky: passed 2 of 3 runs"), "{html}");
 }
 
 #[test]
@@ -326,4 +396,27 @@ fn a_persistent_run_keeps_the_vm_and_its_changes() {
         .unwrap();
     assert_eq!(out["exit_code"], 0, "{out:#}");
     cli.call("vm.force_stop", json!({"vm": "mine"})).unwrap();
+}
+
+/// An installer restarts its system, and the steps after it go on.
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_IMAGE and the OpenSSH client"]
+fn steps_wait_through_a_restart_of_the_guest() {
+    let qemu = env_path("AVM_TEST_QEMU_DIR");
+    let avmd = TestAvmd::start("rrb", Some(&qemu));
+    avmd.without_disk_floor();
+    let mut cli = avmd.client(ClientKind::Cli);
+    build_template(&mut cli);
+    let yaml = r#"schema: 4
+name: restart
+targets: [{template: deb}]
+steps:
+  - {name: before, script: "cp /proc/sys/kernel/random/boot_id before.txt && sync"}
+  - {name: restart, run: [sudo, systemctl, reboot]}
+  - {name: look, screenshot: after, when_still: true, timeout_secs: 120}
+  - {name: again, serial_matches: "(?s)Linux version.*Linux version.*login:", timeout_secs: 180}
+  - {name: after, script: "! cmp -s before.txt /proc/sys/kernel/random/boot_id"}
+"#;
+    let (r, _) = run(&mut cli, json!({"yaml": yaml, "wait": true}));
+    assert_eq!(r["state"], "passed", "{r:#}");
 }

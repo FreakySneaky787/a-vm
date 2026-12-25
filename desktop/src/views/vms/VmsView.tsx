@@ -122,6 +122,7 @@ export function VmsView({
                 onGone={gone}
                 onChanged={reload}
                 openConsole={consoleFor?.id === selected}
+                onOpenTemplates={onOpenTemplates}
               />
             ) : (
               <p className="muted">{t.select}</p>

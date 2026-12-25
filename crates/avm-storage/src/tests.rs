@@ -56,7 +56,7 @@ fn creates_schema_in_a_new_data_dir() {
     let tmp = TempData::new("fresh");
     let store = tmp.open();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 13);
     assert_eq!(
         tables(store.conn()),
         [
@@ -65,6 +65,7 @@ fn creates_schema_in_a_new_data_dir() {
             "guest_access",
             "media",
             "pending_clones",
+            "run_helpers",
             "run_steps",
             "run_targets",
             "runs",
@@ -839,6 +840,8 @@ fn new_template(store: &Store, tmp: &TempData, name: &str) -> NewTemplate {
         config: VmConfig::with_defaults(name, GuestOs::Linux),
         guest_user: "avm".to_owned(),
         source: "image debian-13-genericcloud-amd64.qcow2 (sha256 00…)".to_owned(),
+        parent_id: None,
+        setup_sha256: None,
     }
 }
 
@@ -1185,6 +1188,7 @@ fn new_run(targets: &[&str]) -> NewRun {
                 template_sha512: Some("c".repeat(128)),
                 vm_id: None,
                 vm_name: None,
+                helpers: Vec::new(),
             })
             .collect(),
     }
@@ -1696,4 +1700,174 @@ fn failed_audit_has_failures_and_crashes_newest_first() {
         ]
     );
     assert_eq!(actions(1), ["disk.create"]);
+}
+
+// ---- Schema v11: templates made from templates --------------------------
+
+#[test]
+fn a_template_made_from_another_keeps_its_parent() {
+    let tmp = TempData::new("layers");
+    let mut store = tmp.open();
+    let base = new_template(&store, &tmp, "deb");
+    store.insert_template(&base).unwrap();
+    let script = "ab".repeat(32);
+    let layer = NewTemplate {
+        parent_id: Some(base.id.clone()),
+        setup_sha256: Some(script.clone()),
+        ..new_template(&store, &tmp, "deb-rust")
+    };
+    // Only on a parent that is ready.
+    assert!(matches!(
+        store.insert_template(&layer),
+        Err(StorageError::Conflict(e)) if e.contains("not ready")
+    ));
+    store
+        .mark_template_ready(&base.id, SHA512, 3 << 30, None, GuestAgentSource::Pinned)
+        .unwrap();
+    let rec = store.insert_template(&layer).unwrap();
+    assert_eq!(rec.parent_id.as_deref(), Some(base.id.as_str()));
+    assert_eq!(rec.setup_sha256.as_deref(), Some(script.as_str()));
+    assert_eq!(store.templates_from(&base.id).unwrap(), [rec]);
+    assert!(store.templates_from(&layer.id).unwrap().is_empty());
+
+    // The parent stays as long as the layer does, a failed one too.
+    store
+        .mark_template_failed(&layer.id, "exit code 1")
+        .unwrap();
+    assert!(matches!(
+        store.delete_template(&base.id),
+        Err(StorageError::Conflict(_))
+    ));
+    store.delete_template(&layer.id).unwrap();
+    store.delete_template(&base.id).unwrap();
+
+    let orphan = NewTemplate {
+        parent_id: Some(base.id.clone()),
+        ..new_template(&store, &tmp, "orphan")
+    };
+    assert!(matches!(
+        store.insert_template(&orphan),
+        Err(StorageError::NotFound(_))
+    ));
+}
+
+#[test]
+fn v10_templates_have_no_parent() {
+    let tmp = TempData::new("v10-to-v11");
+    std::fs::create_dir_all(tmp.layout().root()).unwrap();
+    let mut conn = Connection::open(tmp.layout().database()).unwrap();
+    apply_migrations(&mut conn, &MIGRATIONS[..10]).unwrap();
+    let id: String = conn
+        .query_row(
+            "INSERT INTO templates (name, guest_os, disk_path, config_json, guest_user, source,
+                                    created_ms)
+             VALUES ('old', 'linux', 'x', ?1, 'avm', 'image', 1) RETURNING id",
+            [config("old").to_json()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    let t = tmp.open().template(&id).unwrap().unwrap();
+    assert_eq!((t.parent_id, t.setup_sha256), (None, None));
+}
+
+#[test]
+fn a_target_s_helpers_are_kept_with_it() {
+    use avm_domain::RunState;
+    let tmp = TempData::new("helpers");
+    let mut store = tmp.open();
+    let helper = |name: &str| RunHelper {
+        name: name.into(),
+        template_ref: "deb".into(),
+        template_id: Some("1".repeat(32)),
+        template_sha512: Some("d".repeat(128)),
+        vm_id: None,
+        vm_name: None,
+    };
+    let mut new = new_run(&["a", "b"]);
+    new.targets[1].helpers = vec![helper("server"), helper("db")];
+    let run = store.insert_run(&new).unwrap();
+    assert!(run.targets[0].helpers.is_empty());
+    assert_eq!(run.targets[1].helpers, new.targets[1].helpers);
+
+    let vm = store.insert_run_vm(&config("h"), &run.id).unwrap();
+    store
+        .set_helper_vm(&run.id, 1, 1, &vm.id, "run-1-db")
+        .unwrap();
+    assert!(matches!(
+        store.set_helper_vm(&run.id, 0, 0, &vm.id, "x"),
+        Err(StorageError::NotFound(_))
+    ));
+    let helpers = |store: &Store| {
+        store.run(&run.id).unwrap().unwrap().targets[1]
+            .helpers
+            .clone()
+    };
+    assert_eq!(helpers(&store)[0].vm_id, None);
+    assert_eq!(helpers(&store)[1].vm_id.as_ref(), Some(&vm.id));
+
+    // The VM goes, its name stays; the run takes its helpers along.
+    store.delete_vm(&vm.id).unwrap();
+    let db = &helpers(&store)[1];
+    assert_eq!(
+        (&db.vm_id, db.vm_name.as_deref()),
+        (&None, Some("run-1-db"))
+    );
+    store
+        .set_run_state(&run.id, RunState::Cancelled, None)
+        .unwrap();
+    store.delete_run(&run.id).unwrap();
+    assert!(store.run(&run.id).unwrap().is_none());
+
+    let mut twice = new_run(&["a"]);
+    twice.targets[0].helpers = vec![helper("x"), helper("x")];
+    assert!(matches!(
+        store.insert_run(&twice),
+        Err(StorageError::Conflict(_))
+    ));
+}
+
+// ---- Schema v13: VMs that agents made ------------------------------------
+
+#[test]
+fn a_vm_remembers_whether_an_agent_made_it() {
+    let tmp = TempData::new("agent-made");
+    let mut store = tmp.open();
+    let id = store.insert_vm(&config("a")).unwrap().id;
+    assert!(
+        !store.vm_made_by_agent(&id).unwrap(),
+        "the user's, unless said"
+    );
+    store.set_vm_made_by_agent(&id, true).unwrap();
+    assert!(store.vm_made_by_agent(&id).unwrap());
+    store.set_vm_made_by_agent(&id, false).unwrap();
+    assert!(!store.vm_made_by_agent(&id).unwrap());
+    assert!(matches!(
+        store.vm_made_by_agent("nope"),
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.set_vm_made_by_agent("nope", true),
+        Err(StorageError::NotFound(_))
+    ));
+}
+
+#[test]
+fn vms_from_before_v13_are_the_users() {
+    let tmp = TempData::new("v12-to-v13");
+    std::fs::create_dir_all(tmp.layout().root()).unwrap();
+    let mut conn = Connection::open(tmp.layout().database()).unwrap();
+    apply_migrations(&mut conn, &MIGRATIONS[..12]).unwrap();
+    let id: String = conn
+        .query_row(
+            "INSERT INTO vms (name, config_json, created_ms, updated_ms)
+             VALUES ('old', ?1, 1, 1) RETURNING id",
+            [config("old").to_json()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    let store = tmp.open();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    assert!(!store.vm_made_by_agent(&id).unwrap());
 }

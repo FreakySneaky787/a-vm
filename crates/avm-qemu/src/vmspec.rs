@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use avm_domain::{BootDevice, Display, Firmware, HostSupport, Network, Validation, VmConfig};
 
-use crate::launch::{LaunchSpec, SeedBus, SeedMedia, UefiLaunch};
+use crate::launch::{LaunchSpec, SeedBus, SeedMedia, TestNic, UefiLaunch};
 
 /// Volume label of a cloud-init NoCloud seed (`avm_guest::cloudinit::SEED_LABEL`).
 pub const CLOUD_INIT_LABEL: &str = "cidata";
@@ -31,6 +31,8 @@ pub struct VmResources {
     pub ssh_forward_port: Option<u16>,
     /// No outside access on the NAT network (`restrict=on`).
     pub restrict_network: bool,
+    /// The card on a test's private network.
+    pub test_nic: Option<TestNic>,
     /// Resolved UEFI firmware with a per-VM writable vars copy. Required for
     /// [`Firmware::Uefi`] (non-secure) and [`Firmware::UefiSecureBootTpm`]
     /// (Secure Boot build); must be absent for [`Firmware::Bios`].
@@ -57,6 +59,7 @@ impl VmResources {
             shell_socket: None,
             ssh_forward_port: None,
             restrict_network: false,
+            test_nic: None,
             uefi: None,
             tpm_socket: None,
             vnc_socket: None,
@@ -123,6 +126,7 @@ pub fn launch_spec_for(
     spec.shell_socket = resources.shell_socket;
     spec.ssh_forward_port = resources.ssh_forward_port;
     spec.restrict_network = resources.restrict_network;
+    spec.test_nic = resources.test_nic;
     spec.uefi = resources.uefi;
     spec.tpm_socket = resources.tpm_socket;
     if let Some(disk) = &config.system_disk {

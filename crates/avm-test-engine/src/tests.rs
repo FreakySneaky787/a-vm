@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use avm_domain::{StepResult, TargetState};
+use avm_test_spec::input::{ClickOn, MouseButton, Point, ScreenAction, TypedText};
 use avm_test_spec::{Family, Shell};
 
 use crate::*;
@@ -39,7 +40,13 @@ fn suite() -> avm_test_spec::Suite {
 
 #[test]
 fn plans_steps_per_family() {
-    let plan = plan_target(&suite(), Family::Linux, Some(Path::new("/h/proj")), false);
+    let plan = plan_target(
+        &suite(),
+        Family::Linux,
+        &[],
+        Some(Path::new("/h/proj")),
+        false,
+    );
     let names: Vec<_> = plan.steps.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["setup 1", "build", "step 2"]);
     assert_eq!(plan.steps[0].phase, Phase::Setup);
@@ -71,11 +78,12 @@ fn plans_steps_per_family() {
     assert!(!plan.steps[1].secret_env.contains("A"));
     assert!(plan.steps[2].accepts(1) && !plan.steps[2].accepts(2));
     assert_eq!(plan.steps[2].accepted_codes(), "one of 0, 1");
-    assert_eq!(plan.artifacts, ["project/out"]);
+    assert_eq!(plan.artifacts.len(), 1);
+    assert_eq!(plan.artifacts[0].path, "project/out");
     assert_eq!(plan.timeout_secs, 7200);
     assert!(!plan.preserve);
 
-    let win = plan_target(&suite(), Family::Windows, None, true);
+    let win = plan_target(&suite(), Family::Windows, &[], None, true);
     let names: Vec<_> = win.steps.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["setup 2", "build", "step 2", "step 3"]);
     assert!(matches!(
@@ -104,6 +112,8 @@ struct Fake {
     broken: Vec<String>,
     /// Output by step name; default the step's name.
     stdout: HashMap<String, String>,
+    /// The same for the error output; default nothing.
+    stderr: HashMap<String, String>,
     /// Guest files that exist.
     files: Vec<String>,
     /// The call after which the run counts as cancelled.
@@ -146,6 +156,9 @@ impl RunDriver for Fake {
     fn upload(&mut self, _: &Upload, _: u32) -> Result<(), String> {
         self.op("upload")
     }
+    fn flush(&mut self, _: u32) -> Result<(), String> {
+        self.op("flush")
+    }
     fn exec(
         &mut self,
         step: &PlannedStep,
@@ -166,6 +179,9 @@ impl RunDriver for Fake {
             .cloned()
             .unwrap_or_else(|| step.name.clone());
         output(Stream::Stdout, out.as_bytes());
+        if let Some(err) = self.stderr.get(&step.name) {
+            output(Stream::Stderr, err.as_bytes());
+        }
         let code = self.codes.get(&step.name).copied().unwrap_or(Some(0));
         Ok(ExecDone {
             exit_code: code,
@@ -177,8 +193,8 @@ impl RunDriver for Fake {
         self.note(format!("exists {path}"));
         Ok(self.files.iter().any(|f| f == path))
     }
-    fn download(&mut self, _: usize, path: &str, _: u32) -> Result<(), String> {
-        self.calls.push(format!("download {path}"));
+    fn download(&mut self, _: usize, a: &PlannedArtifact, _: u32) -> Result<(), String> {
+        self.calls.push(format!("download {}", a.path));
         match self.fail.get("download") {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -224,7 +240,13 @@ impl RunObserver for Log {
 }
 
 fn run(fake: &mut Fake, preserve: bool) -> (TargetOutcome, Log) {
-    let plan = plan_target(&suite(), Family::Linux, Some(Path::new("/p")), preserve);
+    let plan = plan_target(
+        &suite(),
+        Family::Linux,
+        &[],
+        Some(Path::new("/p")),
+        preserve,
+    );
     let mut log = Log::default();
     let outcome = run_target(&plan, fake, &mut log);
     (outcome, log)
@@ -297,7 +319,7 @@ fn a_failed_step_skips_the_rest_but_artifacts_are_collected() {
 fn continue_on_failure_runs_the_next_step() {
     let mut suite = suite();
     suite.steps[0].continue_on_failure = true;
-    let plan = plan_target(&suite, Family::Linux, None, false);
+    let plan = plan_target(&suite, Family::Linux, &[], None, false);
     let mut fake = Fake::default();
     fake.codes.insert("build".into(), Some(1));
     // A timeout fails the step too.
@@ -373,6 +395,24 @@ fn infrastructure_failures_are_errors() {
         Some("cannot download artifact \"project/out\": no such file")
     );
 
+    // One that is not there because its path starts somewhere else: the
+    // message has the path that was meant.
+    let mut suite = suite();
+    suite.artifacts[0].path = "out".into();
+    let plan = plan_target(&suite, Family::Linux, &[], Some(Path::new("/src")), false);
+    let error_of = |why: &str| {
+        let mut fake = Fake::default();
+        fake.fail.insert("download", why.into());
+        run_target(&plan, &mut fake, &mut Log::default())
+            .error
+            .unwrap()
+    };
+    let error = error_of("out: No such file or directory");
+    assert!(error.contains("home folder"), "{error}");
+    assert!(error.contains("\"project/out\""), "{error}");
+    // Another reason has nothing to do with the path.
+    assert!(!error_of("the VM is gone").contains("home folder"));
+
     // So does a VM that cannot be deleted.
     let mut fake = Fake::default();
     fake.fail.insert("delete", "locked".into());
@@ -411,7 +451,7 @@ steps:
 
 fn checked(fake: &mut Fake) -> TargetOutcome {
     let suite = avm_test_spec::parse(CHECKED).unwrap();
-    let plan = plan_target(&suite, Family::Linux, None, false);
+    let plan = plan_target(&suite, Family::Linux, &[], None, false);
     run_target(&plan, fake, &mut Log::default())
 }
 
@@ -472,7 +512,7 @@ fn output_and_file_checks_decide_the_step() {
 fn the_runs_time_caps_every_command_and_ends_as_an_error() {
     let mut suite = suite();
     suite.timeout_secs = Some(30);
-    let plan = plan_target(&suite, Family::Linux, None, false);
+    let plan = plan_target(&suite, Family::Linux, &[], None, false);
     let mut fake = Fake::default();
     // The build hits the run's time, not its own 600 s.
     fake.codes.insert("build".into(), None);
@@ -544,6 +584,7 @@ fn live_plan() -> TargetPlan {
     plan_target(
         &avm_test_spec::parse(LIVE).unwrap(),
         Family::Linux,
+        &[],
         None,
         false,
     )
@@ -555,7 +596,7 @@ fn plans_a_boot_step() {
         "schema: 3\nname: i\ntargets: [{template: iso}]\nsteps: [{boot: disk}]\n",
     )
     .unwrap();
-    let plan = plan_target(&suite, Family::Linux, None, false);
+    let plan = plan_target(&suite, Family::Linux, &[], None, false);
     assert_eq!(plan.steps[0].command, Command::BootDisk);
     assert!(!plan.steps[0].command.runs_in_guest());
 }
@@ -574,17 +615,77 @@ fn plans_new_step_kinds() {
                 when_still: true
             },
             Command::Screenshot {
-                name: "desktop".into()
+                name: "desktop".into(),
+                when_still: false
             },
         ]
     );
     assert_eq!(plan.steps[0].timeout_secs, 420);
     assert!(plan.steps.iter().all(|s| !s.command.runs_in_guest()));
     assert!(
-        plan_target(&suite(), Family::Linux, None, false)
+        plan_target(&suite(), Family::Linux, &[], None, false)
             .steps
             .iter()
             .all(|s| s.command.runs_in_guest())
+    );
+}
+
+#[test]
+fn plans_the_steps_for_the_screen() {
+    let suite = avm_test_spec::load(
+        "schema: 4
+name: gui
+targets: [{template: win11}]
+env: {PIN: {value: s3cret, secret: true}}
+steps:
+  - {login: desktop}
+  - {open: [notepad.exe, a.txt], cwd: work}
+  - {input: [{click: [1, 2]}, {type: {secret: PIN}}], when_still: true}
+  - {screenshot: s, when_still: true}
+",
+    )
+    .unwrap();
+    let plan = plan_target(&suite, Family::Windows, &[], None, false);
+    let commands: Vec<_> = plan.steps.iter().map(|s| s.command.clone()).collect();
+    let actions = vec![
+        ScreenAction::Click {
+            on: ClickOn::At(Point { x: 1, y: 2 }),
+            button: MouseButton::Left,
+            count: 1,
+            hold: Vec::new(),
+        },
+        ScreenAction::Type(TypedText::new("s3cret")),
+    ];
+    assert_eq!(
+        commands,
+        [
+            Command::Login,
+            Command::Open {
+                program: "notepad.exe".into(),
+                args: vec!["a.txt".into()]
+            },
+            Command::Input {
+                actions,
+                when_still: true
+            },
+            Command::Screenshot {
+                name: "s".into(),
+                when_still: true
+            },
+        ]
+    );
+    assert_eq!(plan.steps[1].cwd.as_deref(), Some("work"));
+    assert!(plan.steps.iter().all(|s| !s.command.runs_in_guest()));
+    assert!(!format!("{commands:?}").contains("s3cret"));
+    let late: Vec<_> = commands.iter().map(|c| c.timeout_message(9)).collect();
+    assert_eq!(
+        late,
+        [
+            "the desktop was not open within 9 s",
+            "the program was not started within 9 s",
+            "the screen did not stand still, or the input was not finished, within 9 s",
+            "the screen did not stand still within 9 s",
+        ]
     );
 }
 
@@ -628,4 +729,136 @@ fn a_serial_pattern_that_times_out_names_the_pattern() {
         o.steps[1].message.as_deref(),
         Some("serial output did not match /state (running|degraded)/ within 600 s")
     );
+}
+
+#[test]
+fn steps_and_artifacts_know_their_vm() {
+    let suite = avm_test_spec::parse(
+        "schema: 4\nname: t\nproject: {path: p}\ntargets: [{template: deb}]\n\
+         helpers: [{name: db, template: deb}, {name: web, template: win11}]\n\
+         setup: [{on: web, script: start}]\n\
+         steps: [{script: ask}, {on: db, script: look, when: linux}, {on: db, run: [x], when: windows}]\n\
+         artifacts: [{path: a}, {path: log/b, on: web}]\n",
+    )
+    .unwrap();
+    let plan = plan_target(
+        &suite,
+        Family::Linux,
+        &[Family::Linux, Family::Windows],
+        Some(Path::new("/p")),
+        false,
+    );
+    let steps: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|s| {
+            let shell = match &s.command {
+                Command::Script { shell, .. } => *shell,
+                other => panic!("{other:?}"),
+            };
+            (s.on.as_deref(), shell, s.cwd.as_deref())
+        })
+        .collect();
+    // A script gets the shell of the guest it runs in; `when` asks for the
+    // target. The project is in every VM.
+    assert_eq!(
+        steps,
+        [
+            (Some("web"), Shell::Powershell, Some("project")),
+            (None, Shell::Sh, Some("project")),
+            (Some("db"), Shell::Sh, Some("project")),
+        ]
+    );
+    let artifacts: Vec<_> = plan
+        .artifacts
+        .iter()
+        .map(|a| (a.on.as_deref(), a.path.as_str()))
+        .collect();
+    assert_eq!(artifacts, [(None, "a"), (Some("web"), "log/b")]);
+
+    // A failure names the VM.
+    let mut driver = Fake::default();
+    driver.fail.insert("download", "no such file".into());
+    let mut seen = Log::default();
+    let outcome = run_target(&plan, &mut driver, &mut seen);
+    let error = outcome.error.unwrap();
+    assert!(error.starts_with("cannot download artifact \"a\": no such file;"));
+    let only_web = TargetPlan {
+        artifacts: plan.artifacts[1..].to_vec(),
+        ..plan
+    };
+    let mut driver = Fake::default();
+    driver.fail.insert("download", "no such file".into());
+    let outcome = run_target(&only_web, &mut driver, &mut Log::default());
+    let error = outcome.error.unwrap();
+    assert!(error.starts_with("cannot download artifact \"log/b\" from helper \"web\": no such"));
+}
+
+/// Runs a suite in which the server loses its power.
+fn run_power(fake: &mut Fake) -> TargetOutcome {
+    let suite = avm_test_spec::parse(
+        "schema: 4
+name: p
+project: {path: proj}
+targets: [{template: deb}]
+helpers: [{name: server, template: deb}]
+steps:
+  - {name: cut, on: server, power: cut}
+  - {name: ask, run: [ask]}
+  - {name: back, on: server, power: restore}
+artifacts: [{path: own}, {path: notes, on: server}]
+",
+    )
+    .unwrap();
+    let plan = plan_target(
+        &suite,
+        Family::Linux,
+        &[Family::Linux],
+        Some(Path::new("/p")),
+        false,
+    );
+    run_target(&plan, fake, &mut Log::default())
+}
+
+#[test]
+fn a_vm_whose_power_goes_has_its_set_up_on_the_disk() {
+    let mut fake = Fake::default();
+    assert_eq!(run_power(&mut fake).state, TargetState::Passed);
+    assert_eq!(fake.calls[3..6], ["upload", "flush", "exec cut"]);
+    // Nobody else waits for it.
+    let mut fake = Fake::default();
+    run(&mut fake, false);
+    assert!(!fake.calls.contains(&"flush".to_owned()));
+}
+
+#[test]
+fn a_vm_without_power_does_not_hide_what_failed() {
+    let mut fake = Fake::default();
+    fake.codes.insert("ask".into(), Some(1));
+    let o = run_power(&mut fake);
+    assert_eq!(o.state, TargetState::Failed, "{o:?}");
+    let why = o.failure.unwrap();
+    assert!(why.starts_with("step \"ask\" failed"), "{why}");
+    assert!(
+        why.contains("\"notes\"") && why.contains("\"server\"") && why.contains("is off"),
+        "{why}"
+    );
+    // The other VM's artifact is there, and nobody asked the one that is off.
+    assert!(fake.calls.contains(&"download own".to_owned()));
+    assert!(!fake.calls.contains(&"download notes".to_owned()));
+}
+
+#[test]
+fn a_vm_that_does_not_come_back_is_a_failed_step() {
+    let mut fake = Fake::default();
+    fake.codes.insert("back".into(), Some(1));
+    fake.stderr
+        .insert("back".into(), "A-VM: the VM ended: no disk\n".into());
+    let o = run_power(&mut fake);
+    assert_eq!(o.state, TargetState::Failed, "{o:?}");
+    assert_eq!(o.steps[2].message.as_deref(), Some("the VM ended: no disk"));
+    let why = o.failure.unwrap();
+    assert!(why.contains("the VM ended: no disk"), "{why}");
+    assert!(why.contains("did not come back"), "{why}");
+    assert!(!fake.calls.contains(&"download notes".to_owned()));
 }

@@ -75,6 +75,9 @@ fn request(port: u16, method: &str, path: &str, host: Option<&str>, extra: &[&st
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let host = host.map_or_else(|| format!("127.0.0.1:{port}"), str::to_owned);
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+    if !extra.iter().any(|h| h.starts_with("Connection:")) {
+        req.push_str("Connection: close\r\n");
+    }
     for h in extra {
         req.push_str(h);
         req.push_str("\r\n");
@@ -193,7 +196,7 @@ fn nothing_is_reachable_without_token_host_and_origin() {
         r.head
     );
     assert!(r.head.contains("Referrer-Policy: no-referrer"));
-    assert!(String::from_utf8_lossy(&r.body).contains("viewer.js"));
+    assert!(String::from_utf8_lossy(&r.body).contains("start.js"));
     assert_eq!(
         request(port, "GET", &format!("/{token}"), None, &[]).status,
         301
@@ -271,6 +274,106 @@ fn nothing_is_reachable_without_token_host_and_origin() {
         TcpStream::connect(("127.0.0.1", port)).is_err(),
         "listener closed"
     );
+}
+
+/// The page needs more than fifty files. A connection for each made it
+/// likely that one failed, and without it the page never starts.
+#[test]
+fn a_browser_loads_all_files_over_one_connection() {
+    let vnc = FakeVnc::start("keep");
+    let session = open_session(
+        vnc.socket.clone(),
+        assets(),
+        Duration::from_secs(30),
+        |_| {},
+    )
+    .unwrap();
+    let (port, token) = (session.port, token_of(&session.url));
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut get = |path: &str| {
+        write!(
+            s,
+            "GET /{token}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let head = read_head(&mut s);
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .expect("a length");
+        let mut body = vec![0; length.parse().unwrap()];
+        s.read_exact(&mut body).unwrap();
+        (head, String::from_utf8(body).unwrap())
+    };
+    let (head, page) = get("");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("Connection: keep-alive"), "{head}");
+    assert!(page.contains("start.js"), "{page}");
+    for file in ["start.js", "viewer.js", "novnc/core/rfb.js"] {
+        let (head, _) = get(file);
+        assert!(head.starts_with("HTTP/1.1 200"), "{file}: {head}");
+    }
+    // A refusal ends the connection, as before.
+    let (head, _) = get("novnc/core/x.js");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    assert!(head.contains("Connection: close"), "{head}");
+    assert_eq!(s.read(&mut [0]).unwrap(), 0);
+}
+
+/// A connection from before the end of the session must not outlive it.
+#[test]
+fn a_kept_connection_ends_with_the_session() {
+    let vnc = FakeVnc::start("late");
+    let (tx, rx) = mpsc::channel::<SessionEnd>();
+    let session = open_session(
+        vnc.socket.clone(),
+        assets(),
+        Duration::from_millis(500),
+        move |e| {
+            let _ = tx.send(e);
+        },
+    )
+    .unwrap();
+    let (port, token) = (session.port, token_of(&session.url));
+    let kept = || {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET /{token}/start.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let head = read_head(&mut s);
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        let length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap();
+        let mut body = vec![0; length.parse().unwrap()];
+        s.read_exact(&mut body).unwrap();
+        s
+    };
+    let mut streams = [kept(), kept()];
+    let end = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!end.connected, "{end:?}");
+    let own = format!("Origin: http://127.0.0.1:{port}");
+    let mut upgrade = UPGRADE.to_vec();
+    upgrade.push(&own);
+    for (s, (path, headers)) in streams
+        .iter_mut()
+        .zip([("start.js", &[][..]), ("websockify", &upgrade[..])])
+    {
+        let mut req = format!("GET /{token}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        for h in headers {
+            req.push_str(h);
+            req.push_str("\r\n");
+        }
+        s.write_all(format!("{req}\r\n").as_bytes()).unwrap();
+        let head = read_head(s);
+        assert!(head.starts_with("HTTP/1.1 410"), "{path}: {head}");
+        assert!(head.contains("Connection: close"), "{path}: {head}");
+    }
 }
 
 #[test]

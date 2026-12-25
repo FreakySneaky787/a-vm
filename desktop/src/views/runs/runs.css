@@ -3,3 +3,7 @@
 .run-target { display: flex; flex-direction: column; gap: var(--space-2); }
 .run-target h3 { margin: 0; font-size: var(--text-md); }
 .run-checks { margin: 0; padding-left: var(--space-5); }
+.run-history { overflow-x: auto; }
+.run-history th { text-align: left; vertical-align: top; font-weight: normal; white-space: nowrap; }
+.run-history thead th > * { display: block; }
+.run-flaky { display: block; white-space: normal; color: var(--color-warning-text); }

@@ -142,6 +142,13 @@ pub fn vm_detail(v: &Value) {
             unfinished(snap)
         );
     }
+    if let Some(used) = v["screen_used"].as_object() {
+        println!(
+            "  screen    last used by the agent {} ({} UTC)",
+            s(&used["by"]),
+            used["at_ms"].as_i64().map(utc).unwrap_or_default()
+        );
+    }
     issues("warnings", &v["warnings"]);
     issues("cannot start yet", &v["not_ready"]);
     if let Some(e) = v["last_error"].as_object() {
@@ -259,6 +266,26 @@ pub fn vm_event(v: &Value) {
         line.push_str(&format!(" ({reason})"));
     }
     println!("{line}");
+}
+
+/// `vm export`: the file, and what another program has to be told.
+pub fn vm_exported(v: &Value) {
+    println!(
+        "exported VM {} to {} ({}, {})",
+        s(&v["vm"]),
+        s(&v["path"]),
+        s(&v["format"]),
+        size(&v["file_bytes"])
+    );
+    println!(
+        "In another program, set up a VM with: {} firmware, the disk on {}, {} vCPUs, {} MiB of \
+         memory (guest: {})",
+        s(&v["firmware"]),
+        s(&v["disk_bus"]),
+        v["vcpus"],
+        v["memory_mib"],
+        s(&v["guest_os"])
+    );
 }
 
 pub fn vm_deleted(v: &Value) {
@@ -601,6 +628,67 @@ pub fn password_set(v: &Value) {
     );
 }
 
+pub fn screenshot(v: &Value) {
+    let still = match v["still"].as_bool() {
+        Some(false) => ", taken while it was still changing",
+        _ => "",
+    };
+    println!(
+        "screen of VM {}: {} ({}x{}{still})",
+        s(&v["vm_name"]),
+        s(&v["file"]),
+        v["width"],
+        v["height"]
+    );
+}
+
+pub fn excerpt(v: &Value) {
+    let places = match v["places"].as_u64() {
+        Some(1) => "in one place of the picture".to_owned(),
+        Some(n) => format!("in {n} places of the picture: a click needs a larger one"),
+        None => "A-VM could not count in time in how many places the picture shows it".to_owned(),
+    };
+    println!(
+        "excerpt {} ({}x{}), {places}",
+        s(&v["file"]),
+        v["width"],
+        v["height"]
+    );
+}
+
+pub fn input_done(v: &Value) {
+    let n = v["actions"].as_u64().unwrap_or(0);
+    println!(
+        "{n} action{} done in VM {}",
+        if n == 1 { "" } else { "s" },
+        s(&v["vm_name"])
+    );
+}
+
+pub fn logged_in(v: &Value) {
+    let already = if v["opened"] == false { " already" } else { "" };
+    println!(
+        "the desktop of {} in VM {} is open{already}",
+        s(&v["user"]),
+        s(&v["vm_name"])
+    );
+}
+
+pub fn opened(v: &Value) {
+    let vm = s(&v["vm_name"]);
+    if v["asks"] == true {
+        println!(
+            "not started yet: Windows asks something on the screen of VM {vm} first; look with \
+             `avm vm screenshot` or `avm console`"
+        );
+        return;
+    }
+    match v["pid"].as_u64() {
+        Some(pid) => println!("started on the desktop of VM {vm} (process {pid})"),
+        None => println!("started on the desktop of VM {vm}"),
+    }
+}
+
 pub fn template_list(v: &Value) {
     let rows = v.as_array().map(Vec::as_slice).unwrap_or_default();
     if rows.is_empty() {
@@ -710,6 +798,18 @@ pub fn template(v: &Value) {
     if !vms.is_empty() {
         println!("  vms       {}", vms.join(", "));
     }
+    if let Some(sha) = v["setup_sha256"].as_str() {
+        println!("  setup     sha-256 {sha}");
+    }
+    let children: Vec<&str> = v["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !children.is_empty() {
+        println!("  base of   {}", children.join(", "));
+    }
     if let Some(e) = v["error"].as_str() {
         println!("  error     {}", e.replace('\n', "\n            "));
     }
@@ -737,11 +837,22 @@ pub fn suite_check(v: &Value) {
             s(&t["template"])
         );
     }
+    for h in v["helpers"].as_array().into_iter().flatten() {
+        println!(
+            "  helper    {} (template {}, {})",
+            s(&h["name"]),
+            s(&h["template"]),
+            h["family"].as_str().unwrap_or("unusable")
+        );
+    }
     for i in v["issues"].as_array().into_iter().flatten() {
         match i["path"].as_str() {
             Some(p) if !p.is_empty() => println!("  error     {p}: {}", s(&i["message"])),
             _ => println!("  error     {}", s(&i["message"])),
         }
+    }
+    for n in v["notes"].as_array().into_iter().flatten() {
+        println!("  note      {}: {}", s(&n["path"]), s(&n["message"]));
     }
 }
 
@@ -761,7 +872,7 @@ pub fn run_event(v: &Value, out: &mut dyn Write, err: &mut dyn Write) -> std::io
             writeln!(out, "==> {} {}", target(v), s(&v["reason"]))?;
         }
         Some("step_started") => {
-            writeln!(out, "==> step {} ({})", s(&v["name"]), s(&v["phase"]))?;
+            writeln!(out, "==> step {} ({})", step_title(v), s(&v["phase"]))?;
         }
         Some("output") => {
             let data = v["base64"]
@@ -894,7 +1005,18 @@ pub fn setting(v: &Value) {
     );
 }
 
+/// What the user should know before an agent is let in.
+pub const AGENTS_SEE_SCREENS: &str = "agents can see the screen of every running VM and use its \
+     mouse and keyboard; the pictures go to the agent's provider";
+
 pub fn mcp_status(v: &Value) {
+    mcp_enabled(v);
+    if v["enabled"] == true {
+        println!("{AGENTS_SEE_SCREENS}");
+    }
+}
+
+pub fn mcp_enabled(v: &Value) {
     if v["enabled"] == true {
         println!("MCP: enabled; agents may use A-VM through avm-mcp");
     } else {
@@ -939,9 +1061,59 @@ pub fn run_cancelled(v: &Value) {
     );
 }
 
+/// `test history`: the runs, then a letter per run for each step.
+pub fn run_history(v: &Value) {
+    let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+    println!("the last runs of {}, newest first", s(&v["suite_name"]));
+    for r in list("runs") {
+        println!(
+            "  {}  {} UTC  {}",
+            short(&r["id"]),
+            utc(r["created_ms"].as_i64().unwrap_or(0)),
+            s(&r["state"])
+        );
+    }
+    println!("steps in the same order (P pass, F fail, E error, - did not run)");
+    for step in list("steps") {
+        let results: String = step["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| match r.as_str() {
+                Some("pass") => 'P',
+                Some("fail") => 'F',
+                Some("error") => 'E',
+                _ => '-',
+            })
+            .collect();
+        println!(
+            "  {results}  {} [{}] {}",
+            s(&step["target"]),
+            s(&step["phase"]),
+            s(&step["name"])
+        );
+        let flaky = &step["flaky"];
+        if let (Some(passed), Some(not)) = (flaky["passed"].as_u64(), flaky["not_passed"].as_u64())
+        {
+            println!(
+                "    flaky: passed {passed} of {} runs on the same files and the same template",
+                passed + not
+            );
+        }
+    }
+}
+
 /// `test report`: the report itself, as A-VM wrote it.
 pub fn run_report(v: &Value) {
     print!("{}", s(&v["text"]));
+}
+
+/// A step's name, and the helper it ran on.
+fn step_title(v: &Value) -> String {
+    match v["on"].as_str() {
+        Some(on) => format!("{} (on {on})", s(&v["name"])),
+        None => s(&v["name"]).to_owned(),
+    }
 }
 
 pub fn run_detail(v: &Value) {
@@ -963,6 +1135,9 @@ pub fn run_detail(v: &Value) {
     if let Some(j) = v["junit"].as_str() {
         println!("  junit     {j}");
     }
+    if let Some(h) = v["html"].as_str() {
+        println!("  html      {h}");
+    }
     for t in v["targets"].as_array().into_iter().flatten() {
         let mut line = format!(
             "  target    {} ({}): {}",
@@ -970,15 +1145,25 @@ pub fn run_detail(v: &Value) {
             s(&t["template"]),
             s(&t["state"])
         );
+        let helpers = || t["helpers"].as_array().into_iter().flatten();
         if t["vm_preserved"] == true {
             line.push_str(&format!(", VM {} kept", s(&t["vm_name"])));
         }
         println!("{line}");
+        for h in helpers() {
+            let mut line = format!("    helper    {} ({})", s(&h["name"]), s(&h["template"]));
+            if t["vm_preserved"] == true
+                && let Some(vm) = h["vm_name"].as_str()
+            {
+                line.push_str(&format!(", VM {vm} kept"));
+            }
+            println!("{line}");
+        }
         if let Some(e) = t["error"].as_str() {
             println!("    {e}");
         }
         for st in t["steps"].as_array().into_iter().flatten() {
-            let mut line = format!("    {:<9} {}", s(&st["result"]), s(&st["name"]));
+            let mut line = format!("    {:<9} {}", s(&st["result"]), step_title(st));
             if let Some(m) = st["message"].as_str() {
                 line.push_str(&format!(": {m}"));
             }

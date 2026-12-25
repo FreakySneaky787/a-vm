@@ -17,7 +17,8 @@
 //! disposable VMs of runs (`runs.rs`). Schema v6 records each run
 //! target's environment; schema v7 how each template's guest got the QEMU
 //! Guest Agent (ADR-0020). Schema v10 adds snapshots and half-copied clones
-//! (ADR-0035, `snapshots.rs`).
+//! (ADR-0035, `snapshots.rs`). Schema v11 adds templates made from templates
+//! (ADR-0038).
 
 pub mod layout;
 mod runs;
@@ -35,7 +36,9 @@ pub use layout::restrict_to_user;
 pub use layout::{
     DataLayout, create_private_dir, default_data_dir, default_runtime_root, is_valid_id,
 };
-pub use runs::{NewRun, NewRunStep, NewRunTarget, RunRecord, RunStepRecord, RunTargetRecord};
+pub use runs::{
+    NewRun, NewRunStep, NewRunTarget, RunHelper, RunRecord, RunStepRecord, RunTargetRecord,
+};
 pub use snapshots::{PendingClone, SnapshotRecord, SnapshotState};
 
 /// Migrations in order; migration `i` brings the schema to version `i + 1`.
@@ -50,6 +53,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0008_audit_client_detail.sql"),
     include_str!("../migrations/0009_template_logins.sql"),
     include_str!("../migrations/0010_snapshots.sql"),
+    include_str!("../migrations/0011_template_layers.sql"),
+    include_str!("../migrations/0012_run_helpers.sql"),
+    include_str!("../migrations/0013_agent_made_vms.sql"),
 ];
 
 /// The schema version this build writes and understands.
@@ -378,6 +384,10 @@ pub struct TemplateRecord {
     /// ready (schema v7).
     pub guest_agent: Option<GuestAgentSource>,
     pub source: String,
+    /// The template whose disk lies below this one's (ADR-0038).
+    pub parent_id: Option<String>,
+    /// SHA-256 of the setup script that made it from its parent.
+    pub setup_sha256: Option<String>,
     /// Why the build failed.
     pub error: Option<String>,
     pub created_ms: i64,
@@ -395,6 +405,9 @@ pub struct NewTemplate {
     pub config: VmConfig,
     pub guest_user: String,
     pub source: String,
+    /// The ready template it is made from (ADR-0038).
+    pub parent_id: Option<String>,
+    pub setup_sha256: Option<String>,
 }
 
 /// How the controller reaches into a VM's guest (ADR-0019).
@@ -491,6 +504,8 @@ struct TemplateRow {
     created_ms: i64,
     ready_ms: Option<i64>,
     guest_agent: Option<String>,
+    parent_id: Option<String>,
+    setup_sha256: Option<String>,
 }
 
 /// What happens to a VM's disks when the VM is deleted.
@@ -724,6 +739,28 @@ impl Store {
             Some((Some(message), Some(at_ms))) => Ok(Some(LastError { at_ms, message })),
             Some(_) => Ok(None),
         }
+    }
+
+    /// Whether an agent made the VM and nobody has set a password in it since
+    /// (ADR-0043). In such a VM `avmd` may choose the password itself.
+    pub fn vm_made_by_agent(&self, id: &str) -> Result<bool> {
+        self.conn
+            .query_row("SELECT agent_made FROM vms WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("VM {id}")))
+    }
+
+    pub fn set_vm_made_by_agent(&self, id: &str, yes: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE vms SET agent_made = ?2 WHERE id = ?1",
+            params![id, yes],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!("VM {id}")));
+        }
+        Ok(())
     }
 
     /// Deletes a VM row. Fails with [`StorageError::Conflict`] while disks
@@ -1213,7 +1250,8 @@ impl Store {
     // ---- Templates -------------------------------------------------------
 
     const TEMPLATE_COLUMNS: &'static str = "id, name, guest_os, state, disk_path, disk_sha512, \
-         size_bytes, config_json, guest_user, host_public_key, source, error, created_ms, ready_ms, guest_agent";
+         size_bytes, config_json, guest_user, host_public_key, source, error, created_ms, ready_ms, guest_agent, \
+         parent_id, setup_sha256";
 
     fn template_from_row(row: &Row<'_>) -> rusqlite::Result<TemplateRow> {
         Ok(TemplateRow {
@@ -1232,6 +1270,8 @@ impl Store {
             created_ms: row.get(12)?,
             ready_ms: row.get(13)?,
             guest_agent: row.get(14)?,
+            parent_id: row.get(15)?,
+            setup_sha256: row.get(16)?,
         })
     }
 
@@ -1270,6 +1310,8 @@ impl Store {
             host_public_key: row.host_public_key,
             guest_agent,
             source: row.source,
+            parent_id: row.parent_id,
+            setup_sha256: row.setup_sha256,
             error: row.error,
             created_ms: row.created_ms,
             ready_ms: row.ready_ms,
@@ -1291,7 +1333,7 @@ impl Store {
     }
 
     /// Records a template in state `building`. The name and the disk path
-    /// must be unused.
+    /// must be unused, and a parent must be ready.
     pub fn insert_template(&mut self, t: &NewTemplate) -> Result<TemplateRecord> {
         if !is_valid_id(&t.id) {
             return Err(StorageError::Invalid(format!("template id {:?}", t.id)));
@@ -1301,12 +1343,24 @@ impl Store {
                 "a template needs a Linux or Windows guest".into(),
             ));
         }
+        if let Some(parent) = &t.parent_id {
+            let parent = self
+                .template(parent)?
+                .ok_or_else(|| StorageError::NotFound(format!("template {parent}")))?;
+            if parent.state != TemplateState::Ready {
+                return Err(StorageError::Conflict(format!(
+                    "template {} is {}, not ready",
+                    parent.id,
+                    parent.state.as_str()
+                )));
+            }
+        }
         let now = now_ms();
         self.conn
             .execute(
                 "INSERT INTO templates (id, name, guest_os, disk_path, config_json, guest_user,
-                                        source, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                        source, created_ms, parent_id, setup_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     t.id,
                     t.name,
@@ -1315,7 +1369,9 @@ impl Store {
                     t.config.to_json(),
                     t.guest_user,
                     t.source,
-                    now
+                    now,
+                    t.parent_id,
+                    t.setup_sha256
                 ],
             )
             .map_err(|e| {
@@ -1352,6 +1408,11 @@ impl Store {
             return Ok(Vec::new());
         }
         self.query_templates("WHERE substr(id, 1, length(?1)) = ?1", &[&prefix])
+    }
+
+    /// The templates made from template `id`, ordered by name.
+    pub fn templates_from(&self, id: &str) -> Result<Vec<TemplateRecord>> {
+        self.query_templates("WHERE parent_id = ?1", &[&id])
     }
 
     /// All templates, ordered by name.
@@ -1483,14 +1544,16 @@ impl Store {
     }
 
     /// Deletes a template record. Fails with [`StorageError::Conflict`]
-    /// while overlays use it. Deleting the files is the caller's job.
+    /// while overlays or other templates use it. Deleting the files is the caller's job.
     pub fn delete_template(&mut self, id: &str) -> Result<()> {
         let changed = self
             .conn
             .execute("DELETE FROM templates WHERE id = ?1", [id])
             .map_err(|e| {
                 if is_constraint(&e) {
-                    StorageError::Conflict(format!("disks are still based on template {id}"))
+                    StorageError::Conflict(format!(
+                        "disks or templates are still based on template {id}"
+                    ))
                 } else {
                     e.into()
                 }

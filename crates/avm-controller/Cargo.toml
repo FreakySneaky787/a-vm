@@ -10,14 +10,20 @@ publish.workspace = true
 [dependencies]
 avm-domain = { path = "../avm-domain" }
 avm-guest = { path = "../avm-guest" }
+avm-picture = { path = "../avm-picture" }
 avm-qemu = { path = "../avm-qemu" }
 avm-storage = { path = "../avm-storage" }
 avm-test-spec = { path = "../avm-test-spec" }
 avm-test-engine = { path = "../avm-test-engine" }
 avm-vm = { path = "../avm-vm" }
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+[dev-dependencies]
+# Draws the screens of the tests (user decision 2026-12-24).
+png = "0.18"
 
 [lints]
 workspace = true

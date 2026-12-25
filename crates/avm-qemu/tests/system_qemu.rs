@@ -345,8 +345,9 @@ fn kill_pid(pid: u32) {
 #[ignore = "requires a QEMU installation (AVM_TEST_QEMU_DIR)"]
 fn snapshots_and_copies_of_an_overlay() {
     use avm_qemu::image::{
-        COPY_CANCELLED, SnapshotAction, change_snapshot, copy_qcow2, create_overlay_sized,
-        create_qcow2, qcow2_virtual_size, resize_qcow2, snapshot_tags,
+        COPY_CANCELLED, EXPORT_FORMATS, SnapshotAction, change_snapshot, convert_to_qcow2,
+        copy_qcow2, create_overlay_sized, create_qcow2, export_qcow2, image_info,
+        qcow2_virtual_size, resize_qcow2, snapshot_tags,
     };
     let runtime = resolve_runtime(&qemu_dir(), RuntimeSource::Environment).unwrap();
     let dir = std::env::temp_dir().join(format!("avm-snap-it-{}", std::process::id()));
@@ -396,6 +397,29 @@ fn snapshots_and_copies_of_an_overlay() {
     let size = |p: &Path| std::fs::metadata(p).unwrap().len();
     assert!(size(&clone) < 40 << 20, "{}", size(&clone));
     assert!(size(&alone) > 100 << 20, "{}", size(&alone));
+
+    for format in EXPORT_FORMATS {
+        let file = dir.join(format!("export.{format}"));
+        export_qcow2(&runtime, &vm, format, &file, &mut |_| true).unwrap();
+        let info = image_info(&runtime, &file).unwrap();
+        assert_eq!(
+            (info.format.as_str(), info.virtual_size),
+            (*format, 1 << 30)
+        );
+        assert_eq!(info.backing_file, None);
+        let back = dir.join(format!("back-{format}.qcow2"));
+        convert_to_qcow2(&runtime, &file, format, &back).unwrap();
+        assert!(run(&back, "read -P 1 0 10M"));
+        assert!(run(&back, "read -P 3 10M 20M"));
+        assert!(run(&back, "read -P 4 900M 1M"));
+        // Hyper-V refuses a sparse file.
+        #[cfg(windows)]
+        if *format == "vhdx" {
+            use std::os::windows::fs::MetadataExt;
+            let attributes = std::fs::metadata(&file).unwrap().file_attributes();
+            assert_eq!(attributes & 0x200, 0, "{attributes:#x}");
+        }
+    }
 
     let stopped = dir.join("stopped.qcow2");
     let e = copy_qcow2(&runtime, &vm, None, &stopped, &mut |_| false).unwrap_err();

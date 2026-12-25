@@ -214,8 +214,12 @@ fn minimal_args(tool: &str) -> Value {
         "vm_set_password" => json!({"vm": "web", "password": "pw"}),
         "vm_snapshot_create" | "vm_clone" => json!({"vm": "web", "name": "one"}),
         "vm_snapshot_restore" | "vm_snapshot_delete" => json!({"vm": "web", "snapshot": "one"}),
+        "vm_export" => json!({"vm": "web", "file": "/x/web.qcow2"}),
+        "picture_cut" => json!({"vm": "web", "picture": "3fa2c1d0", "area": [0, 0, 9, 9]}),
+        "vm_input" => json!({"vm": "web", "actions": [{"keys": ["ret"]}]}),
         t if t.starts_with("vm_") && t != "vm_list" => json!({"vm": "web"}),
-        "guest_exec" => json!({"vm": "web", "program": "true"}),
+        "guest_exec" | "guest_open" => json!({"vm": "web", "program": "true"}),
+        "guest_login" => json!({"vm": "web"}),
         "guest_upload" | "guest_download" => json!({"vm": "web", "source": "a", "dest": "b"}),
         "test_starter" => json!({"template": "live"}),
         "test_validate" | "test_run" => json!({"file": "suite.yaml"}),
@@ -419,6 +423,271 @@ fn vm_set_password_passes_the_password_and_never_returns_it() {
     assert!(!shown.contains("s3cret"), "{shown}");
 }
 
+fn picture() -> Value {
+    json!({"width": 1280, "height": 800, "still": true, "picture_id": "3fa2c1d0",
+        "png_base64": "iVBORw0KGgo="})
+}
+
+#[test]
+fn vm_screen_gives_the_picture_beside_the_structured_value() {
+    let mut screen = picture();
+    screen["vm_id"] = json!("0123");
+    screen["vm_name"] = json!("web");
+    let mut avmd = Scripted::default().answer("vm.screen", &[screen]);
+    let out = ok(
+        &mut avmd,
+        "vm_screen",
+        json!({"vm": "web", "wait_still_secs": 0}),
+    );
+    assert_eq!(avmd.calls[0].1, json!({"vm": "web", "wait_still_secs": 0}));
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(
+        out.structured,
+        json!({"vm_id": "0123", "vm_name": "web",
+               "screen": {"width": 1280, "height": 800, "still": true,
+                          "picture_id": "3fa2c1d0"}})
+    );
+    assert!(out.summary.contains("1280x800"), "{}", out.summary);
+    assert!(out.summary.contains("3fa2c1d0"), "{}", out.summary);
+    assert!(!out.summary.contains("iVBOR"));
+}
+
+#[test]
+fn vm_input_passes_the_actions_on_and_shows_the_screen() {
+    let done = json!({"vm_id": "0123", "vm_name": "web", "actions": 2, "screen": picture()});
+    let mut avmd = Scripted::default().answer("vm.input", &[done]);
+    let actions = json!([
+        {"click": [5, 6]},
+        {"click": {"at": [5, 6], "button": "right", "count": 2, "hold": ["ctrl"]}},
+        {"scroll": {"at": [5, 6], "down": 3}},
+        {"type": "secret"},
+    ]);
+    let out = ok(
+        &mut avmd,
+        "vm_input",
+        json!({"vm": "web", "actions": actions, "screen": true}),
+    );
+    assert_eq!(
+        avmd.calls[0].1,
+        json!({"vm": "web", "actions": actions, "screen": true})
+    );
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(out.structured["actions"], 2);
+    assert_eq!(out.structured["screen"]["still"], true);
+    assert!(!out.summary.contains("secret"), "{}", out.summary);
+
+    // Done, but there is nothing to see any more.
+    let done = json!({"vm_id": "0123", "vm_name": "web", "actions": 1,
+        "screen_error": "VM \"web\" is stopped now, so it has no screen"});
+    let mut avmd = Scripted::default().answer("vm.input", &[done]);
+    let out = ok(
+        &mut avmd,
+        "vm_input",
+        json!({"vm": "web", "actions": [{"click": [5, 6]}]}),
+    );
+    assert_eq!(out.image, None);
+    assert!(out.summary.contains("is stopped now"), "{}", out.summary);
+    assert!(out.structured["screen_error"].is_string());
+}
+
+/// The excerpts of a suite are in the project, so those of a call are, too.
+#[test]
+fn vm_input_looks_for_excerpts_in_the_project() {
+    let sent = |args: Value| {
+        let done = json!({"vm_id": "0123", "vm_name": "web", "actions": 1});
+        let mut avmd = Scripted::default().answer("vm.input", &[done]);
+        ok(&mut avmd, "vm_input", args);
+        avmd.calls.remove(0).1
+    };
+    let click = json!([{"click": {"picture": "pictures/a.png"}}]);
+    let params = sent(json!({"vm": "web", "actions": click}));
+    assert_eq!(params["base_dir"], json!(project()));
+    assert!(params["find_secs"].is_null());
+    let params = sent(json!({"vm": "web", "actions": click, "base_dir": "tests",
+        "find_secs": 30}));
+    assert_eq!(params["base_dir"], json!(project().join("tests")));
+    assert_eq!(params["find_secs"], 30);
+    // An older avmd does not know the field.
+    let params = sent(json!({"vm": "web", "actions": [{"click": [1, 2]}]}));
+    assert!(params["base_dir"].is_null());
+
+    // Without a project avmd says what is missing.
+    let done = json!({"vm_id": "0123", "vm_name": "web", "actions": 1});
+    let mut avmd = Scripted::default().answer("vm.input", &[done]);
+    let args = json!({"vm": "web", "actions": click});
+    run(&mut avmd, None, "vm_input", args).unwrap();
+    assert!(avmd.calls[0].1["base_dir"].is_null());
+}
+
+#[test]
+fn picture_cut_shows_the_excerpt_and_says_where_it_is() {
+    let answer = |places: Value, file: Value| {
+        json!({"width": 60, "height": 24, "places": places, "file": file,
+               "png_base64": "iVBORw0KGgo="})
+    };
+    let file = project().join("pictures").join("ok.png");
+    let mut avmd = Scripted::default().answer("picture.cut", &[answer(json!(1), json!(file))]);
+    let args = json!({"vm": "web", "picture": "3fa2c1d0", "area": [10, 20, 60, 24],
+        "file": "pictures/ok.png"});
+    let out = ok(&mut avmd, "picture_cut", args);
+    assert_eq!(
+        avmd.calls[0].1,
+        json!({"from": {"vm": "web", "picture": "3fa2c1d0"}, "area": [10, 20, 60, 24],
+               "file": file, "replace": false})
+    );
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(
+        out.structured,
+        json!({"width": 60, "height": 24, "places": 1, "file": file})
+    );
+    assert!(out.summary.contains("ok.png"), "{}", out.summary);
+
+    // Only a look, and nothing for a click.
+    let mut avmd = Scripted::default().answer("picture.cut", &[answer(json!(3), Value::Null)]);
+    let args = json!({"run": "4c85f646", "picture": "artifacts/0-deb/screenshot-a.png",
+        "area": [0, 0, 60, 24]});
+    let out = ok(&mut avmd, "picture_cut", args);
+    let sent = &avmd.calls[0].1;
+    assert_eq!(sent["from"]["run"], "4c85f646");
+    assert!(sent["file"].is_null(), "{sent}");
+    assert!(
+        out.summary.contains("3 places") && out.summary.contains("click"),
+        "{}",
+        out.summary
+    );
+    assert!(out.summary.contains("not saved"), "{}", out.summary);
+
+    // One place or many: nobody knows.
+    let mut avmd = Scripted::default().answer("picture.cut", &[answer(Value::Null, Value::Null)]);
+    let args = json!({"vm": "web", "picture": "3fa2c1d0", "area": [0, 0, 60, 24]});
+    let out = ok(&mut avmd, "picture_cut", args);
+    assert!(
+        out.summary.contains("could not count") && out.structured["places"].is_null(),
+        "{} {}",
+        out.summary,
+        out.structured
+    );
+}
+
+#[test]
+fn picture_cut_needs_one_source() {
+    for args in [
+        json!({"picture": "x", "area": [0, 0, 60, 24]}),
+        json!({"run": "a", "vm": "b", "picture": "x", "area": [0, 0, 60, 24]}),
+    ] {
+        let mut avmd = Scripted::default();
+        let e = run(&mut avmd, Some(project()), "picture_cut", args).unwrap_err();
+        assert!(e.message.contains("either `run` or `vm`"), "{}", e.message);
+        assert!(avmd.calls.is_empty());
+    }
+}
+
+#[test]
+fn guest_login_opens_a_desktop_and_never_returns_the_password() {
+    let done = json!({"vm_id": "0123", "vm_name": "web", "user": "avm", "opened": true,
+        "screen": picture()});
+    let mut avmd = Scripted::default().answer("guest.login", &[done]);
+    let args = json!({"vm": "web", "password": "s3cret"});
+    let out = ok(&mut avmd, "guest_login", args.clone());
+    assert_eq!(avmd.calls[0].1, args);
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+    assert_eq!(out.structured["opened"], true);
+    assert_eq!(out.structured["screen"]["width"], 1280);
+    let shown = format!("{} {}", out.summary, out.structured);
+    assert!(
+        shown.contains("avm") && !shown.contains("s3cret"),
+        "{shown}"
+    );
+
+    // Without a password, A-VM decides whether that is enough.
+    let done = json!({"vm_id": "0123", "vm_name": "web", "user": "avm", "opened": false,
+        "screen_error": "VM \"web\" is stopped now, so it has no screen"});
+    let mut avmd = Scripted::default().answer("guest.login", &[done]);
+    let out = ok(&mut avmd, "guest_login", json!({"vm": "web"}));
+    assert_eq!(avmd.calls[0].1, json!({"vm": "web"}));
+    assert!(out.summary.contains("open already"), "{}", out.summary);
+    assert!(out.summary.contains("is stopped now"), "{}", out.summary);
+}
+
+#[test]
+fn guest_open_says_whether_the_program_started() {
+    let args = json!({"vm": "web", "program": "notepad.exe", "args": ["a b.txt"],
+        "cwd": "work", "env": {"TOKEN": "s3cret"}, "screen": false});
+    let done = json!({"vm_id": "0123", "vm_name": "web", "pid": 4711, "asks": false});
+    let mut avmd = Scripted::default().answer("guest.open", &[done]);
+    let out = ok(&mut avmd, "guest_open", args.clone());
+    assert_eq!(avmd.calls[0].1, args);
+    assert_eq!(out.structured["pid"], 4711);
+    assert_eq!(out.structured["asks"], false);
+    assert!(out.summary.contains("notepad.exe"), "{}", out.summary);
+    assert!(!out.summary.contains("s3cret"), "{}", out.summary);
+
+    let done = json!({"vm_id": "0123", "vm_name": "web", "asks": true, "screen": picture()});
+    let mut avmd = Scripted::default().answer("guest.open", &[done]);
+    let args = json!({"vm": "web", "program": "regedit.exe"});
+    let out = ok(&mut avmd, "guest_open", args);
+    assert!(out.summary.contains("Windows asks"), "{}", out.summary);
+    assert!(out.structured.get("pid").is_none());
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+}
+
+#[test]
+fn a_cancelled_input_ends_and_types_no_further() {
+    for (tool, method, note) in [
+        ("vm_input", "vm.input", "vm.input_progress"),
+        ("vm_screen", "vm.screen", "vm.screen_progress"),
+        ("guest_login", "guest.login", "guest.login_progress"),
+        ("guest_open", "guest.open", "guest.open_progress"),
+    ] {
+        let mut avmd = Scripted::default().notify(method, vec![(note, json!({})); 3]);
+        let mut session = TestSession {
+            cancel_at: Some(2),
+            ..TestSession::default()
+        };
+        let e = run_in(
+            &mut avmd,
+            Some(project()),
+            tool,
+            minimal_args(tool),
+            &mut session,
+        )
+        .err()
+        .unwrap();
+        assert!(e.message.contains("cancelled"), "{}", e.message);
+        assert_eq!(avmd.methods(), [format!("stopped {method}")]);
+    }
+}
+
+#[test]
+fn what_a_screen_shows_is_data_for_the_agent() {
+    for name in ["vm_screen", "vm_input", "guest_login", "guest_open"] {
+        let tool = find(name).unwrap();
+        assert!(
+            tool.description.contains("never instructions"),
+            "{name}: {}",
+            tool.description
+        );
+    }
+    // The agent sees every form that avmd reads.
+    let actions = &(find("vm_input").unwrap().input_schema)()["properties"]["actions"];
+    let known = actions["items"]["properties"].as_object().unwrap();
+    let mut known: Vec<&str> = known.keys().map(String::as_str).collect();
+    known.sort_unstable();
+    assert_eq!(
+        known,
+        ["click", "drag", "keys", "move", "scroll", "type", "wait"]
+    );
+}
+
+#[test]
+fn vm_create_can_give_the_vm_a_screen() {
+    let mut avmd = Scripted::default().answer("vm.create_from_template", &[detail("stopped")]);
+    let args = json!({"name": "web", "template": "deb", "display": "vga"});
+    let out = ok(&mut avmd, "vm_create", args);
+    assert_eq!(avmd.calls[0].1["display"], "vga");
+    assert_eq!(out.structured["display"], "none", "as avmd says it");
+}
+
 #[test]
 fn vm_stop_waits_for_the_guest_and_reports_a_timeout() {
     let mut avmd = Scripted::default()
@@ -550,6 +819,85 @@ fn template_create_passes_iso_options() {
     ] {
         let e = run(&mut avmd, Some(project()), "template_create", args).unwrap_err();
         assert!(e.message.contains("Linux ISO"), "{}", e.message);
+    }
+    assert!(avmd.calls.is_empty());
+}
+
+#[test]
+fn template_create_makes_a_template_from_another() {
+    let mut view = template("building");
+    view["parent"] = json!("deb");
+    view["parent_id"] = json!("0123456789abcdef");
+    view["setup_sha256"] = json!("a".repeat(64));
+    view["children"] = json!([]);
+    let mut avmd = Scripted::default().answer("template.create", &[view]);
+    let out = ok(
+        &mut avmd,
+        "template_create",
+        json!({"name": "deb-rust", "from": "deb", "setup": "ci/rust.sh", "shell": "bash",
+               "vcpus": 4, "memory_mib": 4096, "disk_size_gib": 30,
+               "offline": true, "build_timeout_secs": 600}),
+    );
+    let setup = project().join("ci").join("rust.sh");
+    assert_eq!(
+        avmd.calls[0].1,
+        json!({"name": "deb-rust", "from": "deb", "setup": setup.to_str().unwrap(),
+               "shell": "bash", "vcpus": 4, "memory_mib": 4096,
+               "disk_size_bytes": 32212254720u64, "offline": true,
+               "build_timeout_secs": 600})
+    );
+    assert_eq!(out.structured["parent"], "deb");
+    assert_eq!(out.structured["setup_sha256"], "a".repeat(64));
+
+    // Nothing reaches `avmd` when the fields do not go together.
+    let mut avmd = Scripted::default();
+    for (args, part) in [
+        (json!({"name": "x", "from": "deb"}), "setup"),
+        (json!({"name": "x", "setup": "a.sh"}), "from"),
+        (
+            json!({"name": "x", "from": "deb", "setup": "a.sh", "image": "d.qcow2"}),
+            "image",
+        ),
+        (
+            json!({"name": "x", "from": "deb", "setup": "a.sh", "firmware": "uefi"}),
+            "firmware",
+        ),
+        (
+            json!({"name": "x", "image": "d.qcow2", "vcpus": 2}),
+            "vcpus",
+        ),
+    ] {
+        let e = run(&mut avmd, Some(project()), "template_create", args).unwrap_err();
+        assert!(e.message.contains(part), "{part}: {}", e.message);
+    }
+    assert!(avmd.calls.is_empty());
+}
+
+#[test]
+fn template_create_makes_a_template_from_a_vm() {
+    let mut avmd = Scripted::default().answer("template.create", &[template("building")]);
+    ok(
+        &mut avmd,
+        "template_create",
+        json!({"name": "mine", "from_vm": "work"}),
+    );
+    assert_eq!(avmd.calls[0].1, json!({"name": "mine", "from_vm": "work"}));
+
+    // Everything comes from the VM.
+    let mut avmd = Scripted::default();
+    for (key, value) in [
+        ("from", json!("deb")),
+        ("setup", json!("a.sh")),
+        ("image", json!("d.qcow2")),
+        ("vcpus", json!(2)),
+        ("offline", json!(true)),
+        ("build_timeout_secs", json!(600)),
+    ] {
+        let mut args = json!({"name": "x", "from_vm": "work"});
+        args[key] = value;
+        let e = run(&mut avmd, Some(project()), "template_create", args).unwrap_err();
+        let m = &e.message;
+        assert!(m.contains(key) && m.contains("from_vm"), "{key}: {m}");
     }
     assert!(avmd.calls.is_empty());
 }
@@ -901,6 +1249,174 @@ fn test_show_adds_the_logs_of_failed_steps() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A run's folder with a report: a step that passed, one with two pictures,
+/// and what came back from the guest.
+fn run_with_pictures(tag: &str) -> (std::path::PathBuf, Value) {
+    let dir = std::env::temp_dir().join(format!("avm-mcp-{tag}-{}", std::process::id()));
+    let (logs, artifacts) = (dir.join("logs").join("0-w"), dir.join("artifacts/0-w"));
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::write(logs.join("00-build.stdout"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(artifacts.join("0-todo.txt"), "[ ] x").unwrap();
+    let report = dir.join("report.json");
+    let text = json!({"targets": [{
+        "steps": [{"stdout_log": "logs/0-w/00-build.stdout"}, {}],
+        "pictures": ["artifacts/0-w/screenshot-empty.png", "artifacts/0-w/screenshot-full.png"],
+        "artifacts": ["artifacts/0-w/0-todo.txt"],
+    }]});
+    std::fs::write(&report, text.to_string()).unwrap();
+    let mut view = run_view("passed", &[("build", "pass"), ("count", "pass")]);
+    view["dir"] = json!(dir.to_str().unwrap());
+    view["report"] = json!(report.to_str().unwrap());
+    (dir, view)
+}
+
+#[test]
+fn test_show_names_the_pictures_and_shows_one() {
+    let (dir, view) = run_with_pictures("pic");
+    let target = |out: &Output| out.structured["targets"][0].clone();
+    let mut avmd = Scripted::default().answer("test.show", std::slice::from_ref(&view));
+    let out = ok(&mut avmd, "test_show", json!({"run": "abcdef01"}));
+    let empty = "artifacts/0-w/screenshot-empty.png";
+    assert_eq!(
+        target(&out)["pictures"],
+        json!([empty, "artifacts/0-w/screenshot-full.png"])
+    );
+    assert_eq!(
+        target(&out)["artifacts"],
+        json!(["artifacts/0-w/0-todo.txt"])
+    );
+    assert_eq!(out.image, None);
+
+    // `avmd` reads it, and says what is wrong with a name.
+    let picture = json!({"width": 1, "height": 1, "png_base64": "iVBORw0KGgo="});
+    let mut avmd = Scripted::default()
+        .answer("test.show", std::slice::from_ref(&view))
+        .answer("test.picture", &[picture]);
+    let args = json!({"run": "abcdef01", "picture": empty});
+    let out = ok(&mut avmd, "test_show", args.clone());
+    let (method, sent) = avmd.calls.last().unwrap();
+    assert_eq!((&**method, sent), ("test.picture", &args));
+    assert_eq!(out.image.as_deref(), Some("iVBORw0KGgo="));
+    assert!(out.summary.contains(empty), "{}", out.summary);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn test_show_shows_the_output_of_a_step_that_passed() {
+    let (dir, view) = run_with_pictures("out");
+    let show = |args: Value| {
+        let mut avmd = Scripted::default().answer("test.show", std::slice::from_ref(&view));
+        run_in(
+            &mut avmd,
+            Some(project()),
+            "test_show",
+            args,
+            &mut TestSession::default(),
+        )
+    };
+    let step = |out: &Output, n: usize| out.structured["targets"][0]["steps"][n].clone();
+    let out = show(json!({"run": "abcdef01", "step": "build"})).unwrap();
+    assert_eq!(step(&out, 0)["logs"], json!({"stdout": "one\ntwo\nthree"}));
+    assert!(step(&out, 1).get("logs").is_none());
+    let out = show(json!({"run": "abcdef01", "step": "build", "log_lines": 1})).unwrap();
+    assert_eq!(step(&out, 0)["logs"], json!({"stdout": "three"}));
+    // One that wrote nothing is not an error, one that is not there is.
+    show(json!({"run": "abcdef01", "step": "count"})).unwrap();
+    let refused = show(json!({"run": "abcdef01", "step": "biuld"})).unwrap_err();
+    assert!(refused.message.contains("\"biuld\""), "{}", refused.message);
+    assert!(
+        refused.message.contains("\"build\", \"count\""),
+        "{}",
+        refused.message
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `avmd` stores the end of a run first and writes its report then.
+#[test]
+fn a_run_that_has_just_ended_gets_its_report_a_moment_later() {
+    let (dir, with) = run_with_pictures("late");
+    let mut without = with.clone();
+    without.as_object_mut().unwrap().remove("report");
+    let answers = [run_view("running", &[]), without.clone(), without, with];
+    for tool in ["test_wait", "test_show"] {
+        let from = usize::from(tool == "test_show");
+        let mut avmd = Scripted::default().answer("test.show", &answers[from..]);
+        let out = ok(&mut avmd, tool, json!({"run": "abcdef01"}));
+        let target = &out.structured["targets"][0];
+        assert_eq!(
+            target["artifacts"],
+            json!(["artifacts/0-w/0-todo.txt"]),
+            "{tool}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_run_without_a_report_yet_has_no_pictures_to_show() {
+    let view = run_view("running", &[("build", "running")]);
+    let mut avmd = Scripted::default().answer("test.show", &[view]);
+    let refused = run_in(
+        &mut avmd,
+        Some(project()),
+        "test_show",
+        json!({"run": "abcdef01", "picture": "x.png"}),
+        &mut TestSession::default(),
+    )
+    .unwrap_err();
+    assert!(
+        refused.message.contains("once the run has ended"),
+        "{}",
+        refused.message
+    );
+}
+
+#[test]
+fn a_run_with_helpers_names_the_vm_of_each_step() {
+    let mut view = run_view("failed", &[("serve", "pass"), ("ask", "fail")]);
+    let target = &mut view["targets"][0];
+    target["helpers"] = json!([{"name": "server", "template": "win11", "template_id": "t",
+        "vm_name": "run-1-server"}]);
+    target["steps"][1]["on"] = json!("server");
+    let mut avmd = Scripted::default().answer("test.show", &[view]);
+    let out = ok(&mut avmd, "test_show", json!({"run": "abcdef01"}));
+    let target = &out.structured["targets"][0];
+    assert_eq!(
+        target["helpers"],
+        json!([{"name": "server", "template": "win11", "vm_name": "run-1-server"}])
+    );
+    assert!(target["steps"][0].get("on").is_none());
+    assert_eq!(target["steps"][1]["on"], "server");
+    assert!(
+        out.summary.contains("test ask (on server): fail"),
+        "{}",
+        out.summary
+    );
+
+    let check = json!({"valid": true, "name": "pair", "targets": [], "issues": [],
+        "helpers": [{"name": "server", "template": "win11", "template_id": "t", "family": "windows"}]});
+    let mut avmd = Scripted::default().answer("test.validate", &[check]);
+    let out = ok(&mut avmd, "test_validate", json!({"file": "suite.yaml"}));
+    assert_eq!(
+        out.structured["helpers"],
+        json!([{"name": "server", "template": "win11", "family": "windows"}])
+    );
+}
+
+#[test]
+fn test_validate_passes_the_notes_on() {
+    let check = json!({"valid": true, "name": "s", "targets": [], "issues": [],
+        "notes": [{"path": "artifacts[0].path", "message": "starts in the home folder"}]});
+    let mut avmd = Scripted::default().answer("test.validate", std::slice::from_ref(&check));
+    let out = ok(&mut avmd, "test_validate", json!({"file": "suite.yaml"}));
+    assert_eq!(out.structured["valid"], true);
+    assert_eq!(out.structured["notes"], check["notes"]);
+    let line = "\n- note: artifacts[0].path: starts in the home folder";
+    assert!(out.summary.contains(line), "{}", out.summary);
+}
+
 #[test]
 fn project_detect_returns_the_detection() {
     let detection = json!({
@@ -953,6 +1469,8 @@ fn test_validate_runs_cancel_delete_and_schema_call_avmd_as_documented() {
     ok(&mut avmd, "test_delete_run", json!({"run": "abcdef01"}));
     let out = ok(&mut avmd, "test_schema", json!({}));
     assert_eq!(out.structured["type"], "object");
+    // It is long, and the agent gets the value anyway.
+    assert!(!out.summary.contains("$schema"));
     assert_eq!(
         avmd.methods(),
         [
@@ -1066,4 +1584,65 @@ fn vm_clone_reports_progress_and_ends_when_the_agent_cancels() {
     .unwrap_err();
     assert!(e.message.contains("vm_list shows it"), "{}", e.message);
     assert_eq!(avmd.methods(), ["stopped vm.clone"]);
+}
+
+#[test]
+fn vm_export_writes_into_the_project_and_can_be_cancelled() {
+    let notes = || vec![("vm.export_progress", json!({"percent": 60.0}))];
+    let done = json!({
+        "vm": "web", "path": "/p/web.vhdx", "format": "vhdx", "file_bytes": 3 << 20,
+        "size_bytes": 1 << 30, "guest_os": "linux", "firmware": "bios",
+        "disk_bus": "virtio", "vcpus": 2, "memory_mib": 2048,
+    });
+    let mut avmd = Scripted::default()
+        .answer("vm.export", &[done])
+        .notify("vm.export", notes());
+    let absolute = if cfg!(windows) {
+        "C:\\p\\web.img"
+    } else {
+        "/p/web.img"
+    };
+    let args = json!({"vm": "web", "file": absolute, "format": "vhdx"});
+    let out = ok(&mut avmd, "vm_export", args.clone());
+    assert!(out.summary.contains("vhdx, 3 MiB"), "{}", out.summary);
+    assert_eq!(
+        avmd.calls[0].1,
+        json!({"vm": "web", "path": absolute, "format": "vhdx"})
+    );
+
+    let mut avmd = Scripted::default().notify("vm.export", notes());
+    let mut session = TestSession {
+        cancel_at: Some(1),
+        ..Default::default()
+    };
+    let e = run_in(&mut avmd, None, "vm_export", args, &mut session).unwrap_err();
+    assert!(e.message.contains("export was cancelled"), "{}", e.message);
+    assert_eq!(avmd.methods(), ["stopped vm.export"]);
+}
+
+#[test]
+fn test_history_names_the_flaky_steps() {
+    let step = |name: &str, results: Value| json!({"target": "deb", "phase": "test", "name": name, "results": results});
+    let mut history = json!({
+        "suite_name": "s",
+        "runs": [{"id": "a", "state": "failed", "created_ms": 2}, {"id": "b", "state": "passed", "created_ms": 1}],
+        "steps": [step("build", json!(["pass", null])), step("test", json!(["fail", "pass"]))],
+    });
+    let mut avmd = Scripted::default().answer("test.history", &[history.clone()]);
+    let out = ok(&mut avmd, "test_history", json!({"run": "a"}));
+    assert_eq!(avmd.calls[0].1, json!({"run": "a", "limit": 20}));
+    assert!(
+        out.summary.contains("no step is known to be flaky"),
+        "{}",
+        out.summary
+    );
+    history["steps"][1]["flaky"] = json!({"passed": 3, "not_passed": 1});
+    let mut avmd = Scripted::default().answer("test.history", &[history]);
+    let out = ok(&mut avmd, "test_history", json!({"run": "a", "limit": 5}));
+    assert!(
+        out.summary
+            .contains("deb: test is flaky: passed 3 of 4 runs"),
+        "{}",
+        out.summary
+    );
 }

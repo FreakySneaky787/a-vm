@@ -35,13 +35,15 @@ const MAX_REASON: usize = 500;
 
 /// A VM with a supervisor.
 pub(crate) struct RunEntry {
-    commands: Sender<Command>,
+    pub(crate) commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
     pid: Option<u32>,
     /// The guest channel of this run.
     guest: Option<GuestRun>,
     /// The last readiness check of this run.
     readiness: Option<crate::ReadinessView>,
+    /// Who looked at the screen and used it in this run.
+    pub(crate) screen: crate::screen::ScreenLog,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -225,15 +227,22 @@ impl Controller {
     /// Starts a VM and returns once it runs, or with the reason it could
     /// not start (QEMU's own message included).
     pub fn start_vm(&self, client: &Caller, reference: &str) -> Result<VmDetail> {
-        self.start_vm_as(client, crate::Actor::Client, reference)
+        self.start_vm_as(client, crate::Actor::Client, reference, None)
     }
 
-    /// [`Controller::start_vm`] on behalf of `actor`.
+    /// Where a VM's control sockets are while it runs.
+    pub(crate) fn vm_run_dir(&self, vm_id: &str) -> std::path::PathBuf {
+        self.run_root.join("vms").join(vm_id)
+    }
+
+    /// [`Controller::start_vm`] on behalf of `actor`. `test_port` puts the
+    /// VM on a test's private network for this start (ADR-0041).
     pub(crate) fn start_vm_as(
         &self,
         client: &Caller,
         actor: crate::Actor<'_>,
         reference: &str,
+        test_port: Option<u8>,
     ) -> Result<VmDetail> {
         // Probing the host can take a few seconds the first time; do it
         // before taking the store lock.
@@ -256,7 +265,8 @@ impl Controller {
                 }
             }
         };
-        let (request, commands, event) = prepared;
+        let (mut request, commands, event) = prepared;
+        request.test_port = test_port;
         self.live.publish(&event);
 
         let live = Arc::clone(&self.live);
@@ -340,7 +350,7 @@ impl Controller {
             .layout
             .vm_dir(&vm.id)
             .map_err(|e| ControllerError::Internal(e.to_string()))?;
-        let run_dir = self.run_root.join("vms").join(&vm.id);
+        let run_dir = self.vm_run_dir(&vm.id);
         let install = windows_install(&vm.config);
         // A login needs the kernel line edit, which the boot-menu handling
         // types, even when Enter alone would not be pressed.
@@ -390,6 +400,7 @@ impl Controller {
                 pid: None,
                 guest: guest.clone(),
                 readiness: None,
+                screen: crate::screen::ScreenLog::default(),
             },
         );
         Ok((
@@ -401,6 +412,7 @@ impl Controller {
                 ssh_forward_port: guest.as_ref().map(|g| g.ssh_port),
                 qga_socket: guest.and_then(|g| g.qga_socket),
                 restrict_network: false,
+                test_port: None,
                 setup_volume,
                 boot_keys: install.boot_keys,
                 boot_menu_enter: config_boot_menu_enter,
@@ -527,6 +539,23 @@ impl Controller {
             LifecycleOp::ForceStop,
             None,
             Command::ForceStop,
+        )
+    }
+
+    /// Takes a VM of a test its power (ADR-0042).
+    pub(crate) fn cut_power_as(
+        &self,
+        client: &Caller,
+        actor: crate::Actor<'_>,
+        reference: &str,
+    ) -> Result<VmDetail> {
+        self.command(
+            client,
+            actor,
+            reference,
+            LifecycleOp::ForceStop,
+            Some("power cut by a test".into()),
+            Command::CutPower,
         )
     }
 

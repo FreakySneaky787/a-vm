@@ -63,6 +63,9 @@ pub struct QmpClient<S: Read + Write> {
     /// Events before this index have been returned by [`QmpClient::next_event`].
     delivered: usize,
     greeting: Value,
+    /// The id of the last command. QEMU repeats it in the answer, so that an
+    /// answer that comes after its timeout is not taken for the next one.
+    last_id: u64,
 }
 
 impl<S: Read + Write> QmpClient<S> {
@@ -74,6 +77,7 @@ impl<S: Read + Write> QmpClient<S> {
             events: Vec::new(),
             delivered: 0,
             greeting: Value::Null,
+            last_id: 0,
         };
         let deadline = Instant::now() + timeout;
         let greeting = client.read_message(deadline)?;
@@ -144,7 +148,9 @@ impl<S: Read + Write> QmpClient<S> {
         arguments: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, QmpError> {
-        let mut request = json!({ "execute": command });
+        self.last_id += 1;
+        let id = json!(self.last_id);
+        let mut request = json!({ "execute": command, "id": id });
         if let Some(args) = arguments {
             request["arguments"] = args;
         }
@@ -162,7 +168,7 @@ impl<S: Read + Write> QmpClient<S> {
         let deadline = Instant::now() + timeout;
         loop {
             let msg = self.read_message(deadline)?;
-            if self.stash_event(&msg) {
+            if self.stash_event(&msg) || msg.get("id").is_some_and(|other| *other != id) {
                 continue;
             }
             if let Some(ret) = msg.get("return") {
@@ -224,7 +230,8 @@ impl<S: Read + Write> QmpClient<S> {
             }
             match self.read_message(deadline) {
                 Ok(msg) => {
-                    if !self.stash_event(&msg) {
+                    // A late answer: its command has given up already.
+                    if !self.stash_event(&msg) && msg.get("id").is_none() {
                         return Err(QmpError::Protocol(format!(
                             "unexpected message outside a command: {msg}"
                         )));
@@ -255,7 +262,18 @@ impl<S: Read + Write> QmpClient<S> {
             .map(|_| ())
     }
 
-    /// Saves the guest display as PNG (diagnostics only).
+    /// Hands events of the mouse and the keyboard to the guest (QAPI
+    /// `InputEvent`), all at once.
+    pub fn input_send_event(&mut self, events: Vec<Value>) -> Result<(), QmpError> {
+        self.execute(
+            "input-send-event",
+            Some(json!({ "events": events })),
+            COMMAND_TIMEOUT,
+        )
+        .map(|_| ())
+    }
+
+    /// Saves the guest display as PNG.
     pub fn screendump_png(&mut self, path: &Path) -> Result<(), QmpError> {
         let file = path
             .to_str()
@@ -344,8 +362,26 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(sent[0], json!({"execute": "qmp_capabilities"}));
-        assert_eq!(sent[1], json!({"execute": "query-status"}));
+        assert_eq!(sent[0], json!({"execute": "qmp_capabilities", "id": 1}));
+        assert_eq!(sent[1], json!({"execute": "query-status", "id": 2}));
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_another_one() {
+        let stream = scripted(&[
+            GREETING,
+            r#"{"return": {}, "id": 1}"#,
+            // To a command that nobody waits for any more.
+            r#"{"return": {"status": "late"}, "id": 1}"#,
+            r#"{"error": {"class": "GenericError", "desc": "late"}, "id": 1}"#,
+            r#"{"return": {"running": true, "status": "running"}, "id": 2}"#,
+            r#"{"return": {}, "id": 2}"#,
+            r#"{"event": "STOP"}"#,
+        ]);
+        let mut qmp = QmpClient::handshake(stream, COMMAND_TIMEOUT).unwrap();
+        assert_eq!(qmp.query_status().unwrap(), "running");
+        let event = qmp.next_event(COMMAND_TIMEOUT).unwrap().unwrap();
+        assert_eq!(event.name, "STOP");
     }
 
     #[test]
@@ -436,7 +472,7 @@ mod tests {
         let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
         assert_eq!(
             last,
-            json!({"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": "spc"}]}})
+            json!({"execute": "send-key", "id": 2, "arguments": {"keys": [{"type": "qcode", "data": "spc"}]}})
         );
     }
 
@@ -451,8 +487,22 @@ mod tests {
         let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
         assert_eq!(
             last,
-            json!({"execute": "send-key", "arguments": {"keys": [
+            json!({"execute": "send-key", "id": 2, "arguments": {"keys": [
                 {"type": "qcode", "data": "shift"}, {"type": "qcode", "data": "s"}]}})
+        );
+    }
+
+    #[test]
+    fn input_events_go_out_as_one_command() {
+        let stream = scripted(&[GREETING, r#"{"return": {}}"#, r#"{"return": {}}"#]);
+        let mut qmp = QmpClient::handshake(stream, COMMAND_TIMEOUT).unwrap();
+        let event = json!({"type": "abs", "data": {"axis": "x", "value": 5}});
+        qmp.input_send_event(vec![event.clone()]).unwrap();
+        let sent = String::from_utf8(qmp.reader.get_ref().output.clone()).unwrap();
+        let last: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            last,
+            json!({"execute": "input-send-event", "id": 2, "arguments": {"events": [event]}})
         );
     }
 

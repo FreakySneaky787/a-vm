@@ -2,6 +2,7 @@
 
 //! The virtualization backend interface.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +28,10 @@ pub struct LaunchRequest {
     /// network (QEMU `restrict=on`). Template builds that must not need
     /// network access (ADR-0020).
     pub restrict_network: bool,
+    /// The VM's port on the private network of a test with several VMs
+    /// (ADR-0041): it gets a second card, whose frames are at
+    /// [`crate::switch::socket`].
+    pub test_port: Option<u8>,
     /// A folder the guest sees as a read-only removable USB volume: the
     /// answer file of a Windows template build.
     pub setup_volume: Option<SetupVolume>,
@@ -78,6 +83,43 @@ pub enum MachineEvent {
     Other(String),
 }
 
+/// The largest position of the pointer on each axis; the smallest is 0.
+pub const POINTER_MAX: u16 = 32767;
+
+/// One event of a VM's mouse or keyboard, or a pause before the next one.
+#[derive(Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    /// A key, named as a QEMU `QKeyCode`.
+    Key {
+        qcode: String,
+        down: bool,
+    },
+    /// A mouse button, or a notch of the wheel, named as a QEMU
+    /// `InputButton` (`left`, `wheel-up`, …).
+    Button {
+        button: &'static str,
+        down: bool,
+    },
+    /// Where the pointer goes; each axis runs from 0 to [`POINTER_MAX`].
+    Pointer {
+        x: u16,
+        y: u16,
+    },
+    Pause(Duration),
+}
+
+/// Without the key: it may belong to a password.
+impl fmt::Debug for InputEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputEvent::Key { down, .. } => write!(f, "Key(…, {down})"),
+            InputEvent::Button { button, down } => write!(f, "Button({button}, {down})"),
+            InputEvent::Pointer { x, y } => write!(f, "Pointer({x}, {y})"),
+            InputEvent::Pause(time) => write!(f, "Pause({time:?})"),
+        }
+    }
+}
+
 /// A log file the backend writes for each VM, in the VM's directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogFile {
@@ -106,7 +148,12 @@ pub trait Machine: Send {
     fn send_key(&mut self, _qcode: &str) -> Result<(), String> {
         Err("this backend cannot send keys".into())
     }
-    /// Writes the current screen to `path` as PNG, for diagnostics.
+    /// Hands events of the mouse and the keyboard to the guest, all at
+    /// once. Never contains a pause: the supervisor makes those.
+    fn input(&mut self, _events: &[InputEvent]) -> Result<(), String> {
+        Err("this backend has no mouse and no keyboard".into())
+    }
+    /// Writes the current screen to `path` as PNG.
     fn screendump(&mut self, _path: &Path) -> Result<(), String> {
         Err("this backend cannot take screenshots".into())
     }
@@ -114,6 +161,9 @@ pub trait Machine: Send {
     fn exited(&mut self) -> Option<String>;
     /// Ends the process now and returns how it ended.
     fn kill(&mut self) -> Result<String, String>;
+    /// Like [`Machine::kill`], and what the guest had not flushed to its
+    /// disk may be lost, as when a computer loses its power.
+    fn cut_power(&mut self) -> Result<String, String>;
     /// The last lines of the backend's own log, for error messages.
     fn log_tail(&self) -> String;
 }

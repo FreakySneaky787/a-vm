@@ -298,13 +298,21 @@ impl Writer<'_> {
         let mut lines = vec![
             format!("state: {}, created {} UTC", t.state, utc(t.created_ms)),
             format!(
-                "guest: {}, firmware {}, kind {}, VMs from it: {}",
+                "guest: {}, firmware {}, kind {}, VMs from it: {}, templates from it: {}",
                 wire(&t.guest_os),
                 wire(&t.firmware),
                 t.kind,
-                t.vms.len()
+                t.vms.len(),
+                t.children.len()
             ),
         ];
+        if t.parent_id.is_some() {
+            let how = match t.setup_sha256 {
+                Some(_) => "made from another template with a setup script",
+                None => "made from a VM of another template",
+            };
+            lines.push(how.into());
+        }
         if let Some(size) = t.size_bytes {
             lines.push(format!("size: {}", about_size(size)));
         }

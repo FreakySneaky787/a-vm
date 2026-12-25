@@ -123,6 +123,26 @@ pub fn remote_command_line(cmd: &GuestCommand) -> String {
 pub const LINUX_BASH_WRAPPER: &str = r#"command -v bash >/dev/null 2>&1 || { echo 'this step needs bash; the guest has none' >&2; exit 127; }
 exec bash -c "$1""#;
 
+/// The program and arguments that make a Linux guest forget a template build
+/// (ADR-0038): the account may use `sudo` without a password. The guest
+/// prints `marker` when it is done. `public_key` is the build's client key.
+pub fn linux_seal_command(marker: &str, account: &str, public_key: &str) -> (String, Vec<String>) {
+    // Type and body: what stands around them in the file differs.
+    let key: Vec<&str> = public_key.split_whitespace().take(2).collect();
+    let script = include_str!("../assets/linux-layer-seal.sh").replace('\r', "");
+    let args = [
+        "-n",
+        "/bin/sh",
+        "-c",
+        &script,
+        "avm-seal",
+        marker,
+        account,
+        &key.join(" "),
+    ];
+    ("sudo".to_owned(), args.map(str::to_owned).to_vec())
+}
+
 /// The `sh` script that runs a command for `avmd` in a Linux guest
 /// (ADR-0021). Arguments: a working directory (empty: the account's home),
 /// then the program and its arguments. The command runs in its own session
@@ -273,7 +293,8 @@ pub fn write_known_hosts(path: &Path, port: u16, host_public_key: &str) -> Resul
 impl SshTarget {
     /// OpenSSH options: no config files, no agent, only
     /// the per-run key, strict checking against the pinned host key.
-    fn common_args(&self) -> Vec<std::ffi::OsString> {
+    fn common_args(&self, connect_secs: u32) -> Vec<std::ffi::OsString> {
+        let connect = format!("ConnectTimeout={connect_secs}");
         let known_hosts = format!("UserKnownHostsFile=\"{}\"", self.known_hosts.display());
         let user = format!("User={}", self.user);
         let mut args: Vec<std::ffi::OsString> = vec![
@@ -290,7 +311,7 @@ impl SshTarget {
             "GlobalKnownHostsFile=none",
             known_hosts.as_str(),
             user.as_str(),
-            "ConnectTimeout=5",
+            connect.as_str(),
             "LogLevel=ERROR",
         ] {
             args.push("-o".into());
@@ -299,9 +320,14 @@ impl SshTarget {
         args
     }
 
-    /// The full OpenSSH argument vector for `cmd`.
+    /// The full OpenSSH argument vector for `cmd`, as [`SshTarget::spawn`]
+    /// uses it. A guest that is busy may need some time to answer.
     pub fn args(&self, cmd: &GuestCommand) -> Vec<std::ffi::OsString> {
-        let mut args = self.common_args();
+        self.args_within(20, cmd)
+    }
+
+    fn args_within(&self, connect_secs: u32, cmd: &GuestCommand) -> Vec<std::ffi::OsString> {
+        let mut args = self.common_args(connect_secs);
         args.push("-p".into());
         args.push(self.port.to_string().into());
         args.push("127.0.0.1".into());
@@ -323,14 +349,15 @@ impl SshTarget {
             .map_err(|e| format!("cannot start {}: {e}", self.ssh.display()))
     }
 
-    /// Runs `cmd` in the guest. `Err` means SSH itself failed (exit 255 or a
+    /// Runs `cmd` in the guest, to see whether it answers: it gives up on
+    /// the connection after 5 s, and the caller tries again. `Err` means SSH itself failed (exit 255 or a
     /// timeout); a non-zero exit code of the guest command is `Ok`.
     pub fn exec(
         &self,
         cmd: &GuestCommand,
         timeout: Duration,
     ) -> Result<GuestCommandResult, String> {
-        let args = self.args(cmd);
+        let args = self.args_within(5, cmd);
         let args: Vec<&OsStr> = args.iter().map(|a| a.as_os_str()).collect();
         let out = run_tool(&self.ssh, &args, timeout)?;
         if out.code == Some(255) {
@@ -396,6 +423,9 @@ mod tests {
             .collect();
         assert_eq!(&args[..2], ["-F", "none"]);
         assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+        // A guest that is busy, right after a login for example, takes more
+        // than a few seconds to answer.
+        assert!(args.contains(&"ConnectTimeout=20".to_string()));
         assert!(args.contains(&"UserKnownHostsFile=\"/run/avm/known_hosts\"".to_string()));
         assert_eq!(&args[args.len() - 3..], ["127.0.0.1", "--", "uname -a"]);
     }

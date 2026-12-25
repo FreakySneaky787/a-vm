@@ -18,7 +18,10 @@ export function CommandPalette({ commands }: { commands: Command[] }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.altKey) {
         e.preventDefault();
-        setOpen((o) => !o);
+        // Not in front of another dialog: a command would change the view
+        // behind it.
+        const other = document.querySelector('[role="dialog"][data-state="open"]') !== null;
+        setOpen((o) => !o && !other);
       }
     };
     window.addEventListener("keydown", onKey);

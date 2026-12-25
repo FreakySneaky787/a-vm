@@ -64,9 +64,14 @@ pub const ALLOWED_METHODS: &[&str] = &[
     // Simpler suites: "From project…".
     "project.detect",
     "test.starter",
+    // Cutting an excerpt of the screen for a suite.
+    "vm.screen",
+    "test.picture",
+    "picture.cut",
     "test.run",
     "test.runs",
     "test.show",
+    "test.history",
     "test.cancel",
     "test.delete_run",
     // Agents and audit (slice 8).
@@ -101,7 +106,7 @@ pub const ALLOWED_METHODS: &[&str] = &[
 /// D2), each on a connection of its own: `test.watch` streams a run's
 /// events until it ends. Closing the connection cancels `runtime.install`
 /// and `vm.clone`.
-pub const STREAM_METHODS: &[&str] = &["test.watch", "runtime.install", "vm.clone"];
+pub const STREAM_METHODS: &[&str] = &["test.watch", "runtime.install", "vm.clone", "vm.export"];
 
 /// How long a stream may be quiet: a step can run for hours without
 /// output (a run's timeout is at most 24 h).
@@ -137,6 +142,9 @@ pub const LONG_METHODS: &[&str] = &[
     // Waits for a just-started guest first (`wait_secs`).
     "guest.set_password",
     "support.report",
+    // Waits for the VM's supervisor, and searches a picture for seconds.
+    "vm.screen",
+    "picture.cut",
 ];
 
 /// How long a new `avmd` may take to accept connections (as `avm`).

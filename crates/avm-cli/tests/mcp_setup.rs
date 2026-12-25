@@ -66,6 +66,7 @@ fn dry_run_config_and_a_refused_install_write_nothing() {
 
     let (ok, out, err) = s.avm(&["mcp", "install", "--client", "cursor", "--dry-run"]);
     assert!(ok, "{err}");
+    assert!(err.contains("see the screen"), "{err}");
     assert!(out.contains("+    \"a-vm\": {"), "{out}");
     assert!(
         out.contains("--runtime-dir"),
@@ -88,6 +89,7 @@ fn dry_run_config_and_a_refused_install_write_nothing() {
     // avmd is not running: MCP cannot be enabled, so nothing is written.
     let (ok, _, err) = s.avm(&["mcp", "install", "--client", "cursor"]);
     assert!(!ok);
+    assert!(err.contains("see the screen"), "said before: {err}");
     assert!(err.contains("not running") || err.contains("avmd"), "{err}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     assert_eq!(entries(file.parent().unwrap()), 1, "no backup either");

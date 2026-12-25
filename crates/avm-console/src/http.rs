@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The minimal HTTP/1.1 the console bridge needs: one request per
-//! connection, GET only, no request bodies, `Connection: close`.
+//! The minimal HTTP/1.1 the console bridge needs: GET only, no request
+//! bodies. A connection serves one request after the other, because the
+//! viewer page consists of more than fifty files.
 
 use std::io::{self, Read, Write};
 
@@ -31,11 +32,21 @@ impl Request {
         self.header(name)
             .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
     }
+
+    /// Whether another request may follow on the same connection. Not after
+    /// a request with a body: nobody reads it, so its bytes would be taken
+    /// for the next request.
+    pub fn may_be_followed(&self) -> bool {
+        !self.header_has("connection", "close")
+            && self.header("content-length").is_none()
+            && self.header("transfer-encoding").is_none()
+    }
 }
 
-/// Reads a request head. Bytes after the head (none are expected: clients
-/// wait for the response) are an error.
-pub fn read_request(r: &mut impl Read) -> io::Result<Request> {
+/// Reads a request head and nothing past it. `None`: the client closed the
+/// connection or stayed quiet for the socket's read timeout before it sent
+/// a first byte, which is how a kept connection ends.
+pub fn read_request(r: &mut impl Read) -> io::Result<Option<Request>> {
     let mut head = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     // Byte by byte: the head is small, and nothing past it may be consumed.
@@ -43,9 +54,20 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Request> {
         if head.len() >= MAX_HEAD {
             return Err(bad("request head too large"));
         }
-        match r.read(&mut byte)? {
-            0 => return Err(bad("connection closed in the request head")),
-            _ => head.push(byte[0]),
+        match r.read(&mut byte) {
+            Ok(0) if head.is_empty() => return Ok(None),
+            Ok(0) => return Err(bad("connection closed in the request head")),
+            Ok(_) => head.push(byte[0]),
+            Err(e)
+                if head.is_empty()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         }
     }
     let text = std::str::from_utf8(&head).map_err(|_| bad("request head is not UTF-8"))?;
@@ -67,11 +89,11 @@ pub fn read_request(r: &mut impl Read) -> io::Result<Request> {
             .ok_or_else(|| bad("malformed header line"))?;
         headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
-    Ok(Request {
+    Ok(Some(Request {
         method: method.to_owned(),
         target: target.to_owned(),
         headers,
-    })
+    }))
 }
 
 /// Headers sent with every response.
@@ -79,31 +101,38 @@ const COMMON_HEADERS: &str = "Cache-Control: no-store\r\n\
      Referrer-Policy: no-referrer\r\n\
      X-Content-Type-Options: nosniff\r\n";
 
-/// Writes a complete response and asks the client to close the connection.
+/// Writes a complete response. `keep`: the connection stays open for the
+/// next request; otherwise the caller closes it.
 pub fn respond(
     w: &mut impl Write,
+    keep: bool,
     status: u16,
     reason: &str,
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\n{COMMON_HEADERS}Connection: close\r\nContent-Length: {}\r\n",
+        "HTTP/1.1 {status} {reason}\r\n{COMMON_HEADERS}Connection: {}\r\nContent-Length: {}\r\n",
+        if keep { "keep-alive" } else { "close" },
         body.len()
     );
     for (name, value) in extra_headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    w.write_all(head.as_bytes())?;
-    w.write_all(body)?;
+    // In one piece: on a kept connection, a second small write would wait
+    // for the client's delayed acknowledgement of the first.
+    let mut whole = head.into_bytes();
+    whole.extend_from_slice(body);
+    w.write_all(&whole)?;
     w.flush()
 }
 
-/// A plain-text error response.
+/// A plain-text error response; the connection ends with it.
 pub fn respond_error(w: &mut impl Write, status: u16, reason: &str) -> io::Result<()> {
     respond(
         w,
+        false,
         status,
         reason,
         &[("Content-Type", "text/plain; charset=utf-8")],
@@ -124,7 +153,7 @@ mod tests {
         let raw = b"GET /abc/websockify HTTP/1.1\r\nHost: 127.0.0.1:5\r\n\
                     Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\
                     Sec-WebSocket-Key: k\r\n\r\n";
-        let r = read_request(&mut raw.as_slice()).unwrap();
+        let r = read_request(&mut raw.as_slice()).unwrap().unwrap();
         assert_eq!(
             (r.method.as_str(), r.target.as_str()),
             ("GET", "/abc/websockify")
@@ -132,6 +161,20 @@ mod tests {
         assert_eq!(r.header("host"), Some("127.0.0.1:5"));
         assert!(r.header_has("connection", "upgrade"));
         assert!(!r.header_has("connection", "close"));
+    }
+
+    #[test]
+    fn a_request_with_a_body_or_close_is_the_last_one() {
+        let last = |header: &str| {
+            let raw = format!("GET / HTTP/1.1\r\nHost: h\r\n{header}\r\n");
+            let r = read_request(&mut raw.as_bytes()).unwrap().unwrap();
+            !r.may_be_followed()
+        };
+        assert!(!last(""));
+        assert!(!last("Connection: keep-alive\r\n"));
+        assert!(last("Connection: close\r\n"));
+        assert!(last("Content-Length: 5\r\n"));
+        assert!(last("Transfer-Encoding: chunked\r\n"));
     }
 
     #[test]
@@ -144,6 +187,8 @@ mod tests {
         ] {
             assert!(read_request(&mut &raw[..]).is_err(), "{raw:?}");
         }
+        // Closed, or quiet for too long, between two requests: no error.
+        assert_eq!(read_request(&mut &b""[..]).unwrap(), None);
         let huge = vec![b'a'; MAX_HEAD + 10];
         assert!(read_request(&mut huge.as_slice()).is_err());
     }

@@ -23,17 +23,24 @@ mod access;
 mod bootloader;
 mod clones;
 mod console;
+mod cuts;
+mod desktop;
 mod diagnostics;
 mod doctor;
 mod engine;
 mod error;
+mod excerpts;
 mod exec;
+mod exports;
+mod find;
 mod guest;
 mod images;
 mod import;
+mod inputplan;
 mod install;
 mod iso9660;
 mod keys;
+mod layers;
 mod lifecycle;
 mod liveiso;
 mod mcp;
@@ -44,6 +51,7 @@ mod project;
 mod reports;
 mod runs;
 mod runtimes;
+mod screen;
 mod serialshell;
 mod serialtransfer;
 mod settings;
@@ -68,6 +76,8 @@ use avm_storage::{
 use avm_vm::Backend;
 
 pub use access::Caller;
+pub use cuts::{Cut, CutFrom, PictureCut, RunPicture};
+pub use desktop::{GuestLogin, GuestOpen, LoggedIn, Opened};
 pub use diagnostics::MAX_LOG_LINES;
 pub use doctor::{CheckStatus, DoctorCheck, DoctorReport};
 pub use engine::{
@@ -91,21 +101,28 @@ pub use install::{
     InstallerError, NoInstaller, RuntimeInstalled, RuntimeInstaller, SystemInstaller,
 };
 pub use keys::{KeyGen, KeyPair, SshKeygen};
+pub use layers::{DEFAULT_SETUP_TIMEOUT_SECS, MAX_SETUP_SCRIPT_BYTES, MAX_TEMPLATE_LAYERS};
 pub use mcp::{MCP_DISABLED_HINT, McpStatus};
 pub use media::{MAX_MEDIA_NAME, MIN_MEDIA_PREFIX, hash_file, is_disc_image};
 pub use model::{
     AddMedia, AttachMedia, AuditQuery, AuditView, CloneVm, CreateDisk, CreateSnapshot,
-    CreateTemplate, CreateVm, CreateVmFromTemplate, DiskDeleted, DiskView, GuestView, ImportVm,
-    LastErrorView, LiveIsoView, LogView, MediaCheck, MediaDeleted, MediaRef, MediaView,
+    CreateTemplate, CreateVm, CreateVmFromTemplate, DiskDeleted, DiskView, ExportVm, GuestView,
+    ImportVm, LastErrorView, LiveIsoView, LogView, MediaCheck, MediaDeleted, MediaRef, MediaView,
     ReadinessView, RestoreSnapshot, ShutdownVm, SnapshotRef, SnapshotView, TemplateDeleted,
-    TemplateView, VmChanges, VmDeleted, VmDetail, VmEvent, VmLogs, VmLogsRequest, VmSummary,
+    TemplateView, VmChanges, VmDeleted, VmDetail, VmEvent, VmExported, VmLogs, VmLogsRequest,
+    VmSummary,
 };
 pub use password::{GuestSetPassword, MAX_PASSWORD_WAIT_SECS, PasswordSet};
 pub use project::{DetectProject, MAX_DETECT_READ_BYTES, ProjectDetection, Starter, StarterSuite};
-pub use reports::{DEFAULT_REPORT_BYTES, RunDeleted, RunMarkdown};
+pub use reports::{
+    DEFAULT_HISTORY_RUNS, DEFAULT_REPORT_BYTES, MAX_HISTORY_RUNS, RunDeleted, RunReportText,
+};
 pub use runtimes::{
     MIN_RUNTIME_PREFIX, QemuRuntimes, RuntimeFacts, RuntimeList, RuntimeVerification, RuntimeView,
     Runtimes,
+};
+pub use screen::{
+    InputDone, MAX_STILL_WAIT_SECS, Picture, ScreenRequest, ScreenUse, ScreenView, VmInput,
 };
 pub use settings::SettingView;
 pub use storage::{StorageUsage, UsageItem};
@@ -213,7 +230,7 @@ pub struct Controller {
     /// SSH keys for guest access.
     keygen: Arc<dyn KeyGen>,
     /// Probes and commands of the guest channel.
-    channel: Box<dyn GuestChannel>,
+    channel: Arc<dyn GuestChannel>,
     /// The QEMU runtimes; `images` and `backend` use the selected one.
     runtimes: Box<dyn Runtimes>,
     /// Per-user runtime directory; each running VM gets `vms/<id>` in it
@@ -308,7 +325,7 @@ impl Controller {
             images: Arc::from(images),
             backend,
             keygen: Arc::new(SshKeygen),
-            channel: Box::new(OpenSshChannel),
+            channel: Arc::new(OpenSshChannel),
             runtimes,
             run_root,
             guest_tools: None,
@@ -341,7 +358,7 @@ impl Controller {
 
     /// Replaces the guest channel (tests).
     pub fn with_channel(mut self, channel: Box<dyn GuestChannel>) -> Self {
-        self.channel = channel;
+        self.channel = Arc::from(channel);
         self
     }
 
@@ -472,6 +489,7 @@ impl Controller {
             restoring,
             pid: None,
             ssh_port: None,
+            screen_used: None,
             last_error,
             guest: None,
             live_iso: None,
@@ -500,6 +518,7 @@ impl Controller {
         let vm = Self::find_vm(&store, reference)?;
         let mut detail = Self::detail(&store, vm)?;
         detail.pid = self.live.pid(&detail.id);
+        detail.screen_used = self.live.screen_used(&detail.id);
         detail.ssh_port = self.live.guest_run(&detail.id).map(|g| g.ssh_port);
         if let Some(g) = &detail.config.guest {
             // The template of the system disk, while it exists.
@@ -627,9 +646,20 @@ impl Controller {
             let vm = store
                 .vm(&vm.id)?
                 .ok_or_else(|| ControllerError::Internal("created VM vanished".into()))?;
+            Self::note_maker(store, client, &vm.id);
             let target = vm_target(&vm.id);
             Ok((Self::detail(store, vm)?, target, Some(detail)))
         })
+    }
+
+    /// Remembers that an agent made a new VM: in it, `guest.login` may
+    /// choose the password itself. What decides is the kind of the client,
+    /// which an agent cannot choose. Should this fail, the VM counts as the
+    /// user's, which is the safe side.
+    pub(crate) fn note_maker(store: &Store, client: &Caller, vm_id: &str) {
+        if client.is_agent() {
+            let _ = store.set_vm_made_by_agent(vm_id, true);
+        }
     }
 
     pub fn edit_vm(

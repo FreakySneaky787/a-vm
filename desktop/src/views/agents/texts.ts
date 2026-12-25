@@ -10,7 +10,7 @@ export const agentTexts = {
     disabled: "Disabled",
     state: "State",
     about:
-      "Coding agents reach A-VM through its MCP server only while MCP is enabled. They then have full control over A-VM's VMs, templates and runs, and none over the rest of the host.",
+      "Coding agents reach A-VM through its MCP server only while MCP is enabled. They then have full control over A-VM's VMs, templates and runs, and none over the rest of the host. They can see the screen of every running VM and use its mouse and keyboard; the pictures go to the provider of the agent.",
     next: "Agents are let in, but each one also needs A-VM's entry in its configuration: set it up below.",
     enable: "Enable MCP",
     disable: "Disable MCP",

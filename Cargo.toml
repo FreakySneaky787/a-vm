@@ -9,6 +9,7 @@ members = [
     "crates/avm-vm",
     "crates/avm-test-spec",
     "crates/avm-test-engine",
+    "crates/avm-picture",
     "crates/avm-console",
     "crates/avm-controller",
     "crates/avmd",
@@ -18,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -36,4 +37,19 @@ all = { level = "warn", priority = -1 }
 # Hashing disk images (template bases, ISOs) in unoptimized test builds takes
 # minutes per GB; optimizing just the hash crate keeps the tests quick.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# The same for the search for an excerpt in a picture of the screen, and for
+# unpacking those pictures.
+[profile.dev.package.avm-picture]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
 opt-level = 3

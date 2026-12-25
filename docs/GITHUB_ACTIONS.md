@@ -211,12 +211,12 @@ jobs:
 ### What the job shows
 
 - **The check:** the step "Report the result" ends with `avm test watch`'s exit code: 0 when the run passed, 1 when a test failed, 2 on an error. If the run never started, it fails with the error from `avm`.
-- **The summary:** `avm test report <run>` in Markdown. It has the targets, the steps, the failed checks, and the last lines of failed steps' output, cut to GitHub's limit of 1 MiB.
-- **The artifact:** the run's directory: `report.json`, `junit.xml`, the step logs and the files the suite's `artifacts` downloaded. The suite's `max_artifact_bytes` ceiling still applies.
+- **The summary:** `avm test report <run>` in Markdown. It has the targets, the steps, the failed checks, and the last lines of failed steps' output, cut to GitHub's limit of 1 MiB. A step that passed before on the same files and the same template is marked as flaky.
+- **The artifact:** the run's directory: `report.html` for the browser, with the pictures that the run took, `report.json`, `junit.xml`, the step logs and the files the suite's `artifacts` downloaded. The suite's `max_artifact_bytes` ceiling still applies.
 
 ### Secrets
 
-Values a suite marks `secret: true` never appear in reports, logs or artifacts. Pass a GitHub secret to a suite only that way, as an environment value of the step, and mark it `secret: true` in the suite.
+A-VM writes values that a suite marks `secret: true` into no report and no log. What a program prints itself, and what a picture of the screen shows, is kept as it is: do not print such a value, and take no picture while it can be read on the screen. Pass a GitHub secret to a suite only that way, as an environment value of the step, and mark it `secret: true` in the suite.
 
 ### Cancelling
 

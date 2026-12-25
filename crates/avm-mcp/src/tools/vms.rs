@@ -106,7 +106,8 @@ pub(super) const SET_PASSWORD: Tool = Tool {
         so that a person can log in at its console. Templates leave the account without \
         a usable password; A-VM itself uses its SSH key, and SSH logins with a password \
         stay off. Give `wait_secs` right after vm_start to wait for the guest first. The \
-        password is not returned, stored or logged. Only set one the user asked for.",
+        password is not returned, stored or logged. Only set one the user asked for; \
+        guest_login opens the desktop of a VM that you created without one.",
     input_schema: password_input,
     output_schema: password_schema,
     effect: Effect::Destructive { idempotent: true },
@@ -141,7 +142,14 @@ pub(super) fn view(d: &Value) -> Value {
     );
     v.extend(pick(
         config,
-        &["name", "guest_os", "vcpus", "memory_mib", "firmware"],
+        &[
+            "name",
+            "guest_os",
+            "vcpus",
+            "memory_mib",
+            "firmware",
+            "display",
+        ],
     ));
     let disks: Vec<Value> = d["disks"]
         .as_array()
@@ -200,6 +208,10 @@ pub(super) fn vm_schema() -> Value {
             "vcpus": { "type": "integer" },
             "memory_mib": { "type": "integer" },
             "firmware": { "type": "string" },
+            "display": {
+                "type": "string",
+                "description": "`vga`: vm_screen and vm_input work. `none`: no screen."
+            },
             "disks": {
                 "type": "array",
                 "items": {
@@ -271,6 +283,7 @@ pub(super) fn vm_output(v: Value, prefix: &str) -> Output {
     Output {
         summary: format!("{prefix}{}", line(&v)),
         structured: v,
+        image: None,
     }
 }
 
@@ -344,6 +357,7 @@ fn vm_list(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, ToolE
     Ok(Output {
         summary,
         structured: json!({ "vms": vms }),
+        image: None,
     })
 }
 
@@ -436,6 +450,7 @@ fn vm_logs(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, ToolE
     Ok(Output {
         summary,
         structured: json!({ "id": logs["id"], "name": logs["name"], "logs": list }),
+        image: None,
     })
 }
 
@@ -458,6 +473,11 @@ fn create_input() -> Value {
             "disk_size_gib": {
                 "type": "integer", "minimum": 1, "maximum": 65536,
                 "description": "Grow the system disk to this size; default: the template's."
+            },
+            "display": {
+                "type": "string", "enum": ["vga", "none"],
+                "description": "`vga` gives the VM a screen, for vm_screen and vm_input. \
+                    Default: a screen for Windows guests, none for Linux guests."
             }
         }),
         &["name", "template"],
@@ -479,6 +499,9 @@ fn vm_create(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, Too
     }
     if let Some(gib) = u64_arg(args, "disk_size_gib") {
         params["disk_size_bytes"] = json!(gib << 30);
+    }
+    if let Some(display) = args.get("display") {
+        params["display"] = display.clone();
     }
     let v = view(&ctx.call("vm.create_from_template", params, CREATE_TIMEOUT)?);
     Ok(vm_output(v, "created VM "))
@@ -623,6 +646,7 @@ fn vm_wait_ready(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output,
             &r,
             &["id", "name", "seconds", "agent_seconds", "ssh_port"],
         )),
+        image: None,
     })
 }
 
@@ -676,6 +700,7 @@ fn vm_set_password(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Outpu
             r["user"].as_str().unwrap_or("?")
         ),
         structured: Value::Object(pick(&r, &["vm_id", "vm_name", "user"])),
+        image: None,
     })
 }
 
@@ -718,5 +743,6 @@ fn vm_delete(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, Too
     Ok(Output {
         summary,
         structured: Value::Object(pick(&d, &["id", "name", "deleted_disks", "leftover_files"])),
+        image: None,
     })
 }

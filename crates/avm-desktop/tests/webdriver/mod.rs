@@ -173,8 +173,23 @@ impl Driver {
 
     /// Starts the application and opens a session on its window.
     pub fn session(&self, app: &Path) -> Session {
-        let caps =
-            json!({"capabilities": {"alwaysMatch": {"tauri:options": {"application": app}}}});
+        // What `tauri-driver` makes of its own options, and one more: with
+        // `enable-logging`, which msedgedriver adds, every start opens a
+        // terminal window on the desktop.
+        let caps = if cfg!(windows) {
+            json!({
+                "browserName": "webview2",
+                "ms:edgeChromium": true,
+                "ms:edgeOptions": {
+                    "binary": app,
+                    "args": [],
+                    "excludeSwitches": ["enable-logging"],
+                },
+            })
+        } else {
+            json!({"tauri:options": {"application": app}})
+        };
+        let caps = json!({"capabilities": {"alwaysMatch": caps}});
         let value = request(self.port, "POST", "/session", Some(&caps))
             .unwrap_or_else(|e| panic!("cannot start a session on {}: {e}", app.display()));
         let id = value["sessionId"]
@@ -314,21 +329,28 @@ impl Session {
         .unwrap_or_else(|e| panic!("executing {script:?}: {e}"))
     }
 
-    /// Clears an input and types `text` into it (WebDriver "Element Clear"
-    /// and "Element Send Keys"), as a user would.
+    /// Replaces the text of the field `el`. React does not notice how
+    /// WebDriver clears a field: when the page is drawn again before the
+    /// first key, the old text is back and `text` lands behind it. So the
+    /// field is read afterwards, and filled again if it holds anything else.
     pub fn type_into(&self, el: &Element, text: &str) {
-        self.call(
-            "POST",
-            &format!("/element/{}/clear", el.0),
-            Some(&json!({})),
-        )
-        .unwrap_or_else(|e| panic!("clearing {el:?}: {e}"));
-        self.call(
-            "POST",
-            &format!("/element/{}/value", el.0),
-            Some(&json!({"text": text})),
-        )
-        .unwrap_or_else(|e| panic!("typing into {el:?}: {e}"));
+        for _ in 0..5 {
+            self.call(
+                "POST",
+                &format!("/element/{}/clear", el.0),
+                Some(&json!({})),
+            )
+            .unwrap_or_else(|e| panic!("clearing {el:?}: {e}"));
+            self.send_keys(el, text);
+            let holds = self
+                .call("GET", &format!("/element/{}/property/value", el.0), None)
+                .unwrap_or_else(|e| panic!("reading {el:?}: {e}"));
+            if holds == text {
+                return;
+            }
+        }
+        // Not its content: it can be a password.
+        panic!("{el:?} does not take the text typed into it");
     }
 
     /// Sends keys to `el` without clearing it (WebDriver "Element Send
@@ -360,6 +382,17 @@ impl Session {
             Some(&json!({})),
         )
         .unwrap_or_else(|e| panic!("click on {el:?}: {e}"));
+    }
+
+    /// Drags with the mouse from one point of the window to the other, in
+    /// CSS pixels (WebDriver "Perform Actions").
+    pub fn drag(&self, from: (i64, i64), to: (i64, i64)) {
+        let go = |(x, y): (i64, i64), ms: u32| json!({"type": "pointerMove", "duration": ms, "x": x, "y": y, "origin": "viewport"});
+        let mouse = json!({"type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+            "actions": [go(from, 0), {"type": "pointerDown", "button": 0}, go(to, 200),
+                        {"type": "pointerUp", "button": 0}]});
+        self.call("POST", "/actions", Some(&json!({"actions": [mouse]})))
+            .unwrap_or_else(|e| panic!("dragging from {from:?} to {to:?}: {e}"));
     }
 
     /// Makes the frame `el` the browsing context (WebDriver "Switch To

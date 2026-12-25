@@ -19,6 +19,7 @@ export const vmTexts = {
     forceStop: "Force stop",
     edit: "Edit",
     clone: "Clone…",
+    export: "Export…",
     delete: "Delete",
   },
   failed: (action: string, name: string) => `${action} ${name} failed`,
@@ -127,6 +128,38 @@ export const vmTexts = {
     progress: (percent: number) => `Copied ${Math.floor(percent)} %`,
     done: (source: string, name: string) => `${source} was cloned to ${name}`,
   },
+  export: {
+    title: (name: string) => `Export ${name}`,
+    body: "Writes the VM's disk as it is now into one new file: as a backup, for another computer, or for another program. Its snapshots and settings are not in the file.",
+    content: "Everything on the disk is in the file, saved logins and keys too. Give it only to people who may have them.",
+    tpm: "The VM's TPM does not go along. If BitLocker protects the disk, keep its recovery key at hand.",
+    format: "Format",
+    formats: {
+      qcow2: "qcow2, for QEMU and A-VM",
+      vmdk: "vmdk, for VMware and VirtualBox",
+      vhdx: "vhdx, for Hyper-V",
+    },
+    start: "Choose a file and export…",
+    writing: "Exporting…",
+    progress: (percent: number) => `Exported ${Math.floor(percent)} %`,
+    doneTitle: (name: string) => `${name} was exported`,
+    file: "File",
+    size: "Size",
+    tell: "Set up the VM in the other program like this. Whether the system starts there also depends on its drivers.",
+    controller: "Disk controller",
+    close: "Close",
+  },
+  template: {
+    action: "Make a template…",
+    title: (name: string) => `Make a template from ${name}`,
+    body: "A-VM copies the VM without its snapshots, starts the copy once to prepare it, and keeps it as a template. The VM itself stays as it is; you can use it again as soon as it is copied.",
+    contentLinux:
+      "Everything on its disk is in every VM of the template, such as your files, saved logins and keys you made. Taken out are only the guest account's password and, on Linux, A-VM's own keys and the identity of the machine.",
+    contentWindows:
+      "Everything on its disk is in every VM of the template, such as your files, saved logins and keys you made. Only the guest account's password is taken out.",
+    name: "Name",
+    start: "Start build",
+  },
   keepDisks: "Keep its disks (they stay as detached disks)",
   leftovers: (name: string) => `${name} was deleted, but some files could not be removed`,
   disks: {
@@ -172,6 +205,8 @@ export const vmTexts = {
     notRunning: "The console is available while the VM runs.",
     noDisplay: "This VM has no display. Give it one with Edit (display: vga) while it is stopped.",
     frameTitle: (name: string) => `Console of ${name}`,
+    usedBy: (agent: string, at: string) =>
+      `The agent ${agent} last used this screen at ${at}. It has the same mouse and keyboard as you.`,
   },
   logs: {
     title: "Logs",

@@ -26,3 +26,5 @@ workspace = true
 [dev-dependencies]
 # The MCP server in-process against the real avmd (Phase 4).
 avm-mcp = { path = "../avm-mcp" }
+# Cuts an excerpt out of a picture of a real screen.
+png = "0.18"

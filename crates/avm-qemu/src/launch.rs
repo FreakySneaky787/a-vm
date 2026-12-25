@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use avm_domain::testnet::OUTSIDE_MAC;
 use avm_domain::{Accelerator, DiskBus, NicModel};
 
 use crate::runtime::QemuRuntime;
@@ -48,6 +49,8 @@ pub struct LaunchSpec {
     /// the VM (no internet, no host services); the SSH forward still works.
     /// Template builds use it to prove they need no network (ADR-0020).
     pub restrict_network: bool,
+    /// The card on the private network of a test with several VMs.
+    pub test_nic: Option<TestNic>,
     /// UEFI firmware; `None` boots with QEMU's default BIOS.
     pub uefi: Option<UefiLaunch>,
     /// swtpm control socket for an emulated TPM 2.0 (CRB interface).
@@ -111,12 +114,21 @@ pub struct UefiLaunch {
 
 /// The id of the user-mode network backend the card is attached to.
 const NETDEV_ID: &str = "net0";
+const TEST_NETDEV_ID: &str = "net1";
 
 fn nic_qemu_name(model: NicModel) -> &'static str {
     match model {
         NicModel::VirtioNet => "virtio-net-pci",
         NicModel::E1000e => "e1000e",
     }
+}
+
+/// A second network card whose frames QEMU serves on a local socket
+/// (ADR-0041). The switch in `avm-vm` carries them to the other VMs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestNic {
+    pub socket: PathBuf,
+    pub mac: String,
 }
 
 impl LaunchSpec {
@@ -144,6 +156,7 @@ impl LaunchSpec {
             shell_socket: None,
             ssh_forward_port: None,
             restrict_network: false,
+            test_nic: None,
             uefi: None,
             tpm_socket: None,
             disk_bus: DiskBus::Virtio,
@@ -461,8 +474,29 @@ pub fn build_args(spec: &LaunchSpec) -> Result<Vec<String>, String> {
             args.push("-netdev".into());
             args.push(netdev);
             args.push("-device".into());
-            args.push(format!("{},netdev={NETDEV_ID}", nic_qemu_name(model)));
+            // With a second card the guest needs to know which is which.
+            let mac = match &spec.test_nic {
+                Some(_) => format!(",mac={OUTSIDE_MAC}"),
+                None => String::new(),
+            };
+            args.push(format!("{},netdev={NETDEV_ID}{mac}", nic_qemu_name(model)));
         }
+    }
+    if let Some(nic) = &spec.test_nic {
+        let Some(model) = spec.nic_model else {
+            return Err("a test network needs the first network card, too".to_owned());
+        };
+        args.push("-netdev".into());
+        args.push(format!(
+            "stream,id={TEST_NETDEV_ID},server=on,addr.type=unix,addr.path={}",
+            escape_option_value(&nic.socket.to_string_lossy())
+        ));
+        args.push("-device".into());
+        args.push(format!(
+            "{},netdev={TEST_NETDEV_ID},mac={}",
+            nic_qemu_name(model),
+            nic.mac
+        ));
     }
 
     Ok(args)
@@ -879,6 +913,32 @@ mod tests {
             "the card must be a -device of its own (MSI-X)"
         );
         assert!(value_after(&args, "-nic").is_empty());
+    }
+
+    #[test]
+    fn the_test_network_is_a_second_card_on_a_local_socket() {
+        let mut s = spec();
+        s.ssh_forward_port = Some(40022);
+        s.test_nic = Some(TestNic {
+            socket: PathBuf::from("/run/a,b/net.sock"),
+            mac: "52:54:00:d5:4d:0b".into(),
+        });
+        let args = build_args(&s).unwrap();
+        assert_eq!(
+            value_after(&args, "-netdev"),
+            [
+                "user,id=net0,hostfwd=tcp:127.0.0.1:40022-:22",
+                "stream,id=net1,server=on,addr.type=unix,addr.path=/run/a,,b/net.sock"
+            ]
+        );
+        let devices = value_after(&args, "-device");
+        // The guest tells its cards apart by these addresses.
+        assert!(devices.contains(&"virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56"));
+        assert!(devices.contains(&"virtio-net-pci,netdev=net1,mac=52:54:00:d5:4d:0b"));
+        // The first card is the way in: there is no test network without it.
+        s.ssh_forward_port = None;
+        s.nic_model = None;
+        assert!(build_args(&s).is_err());
     }
 
     #[test]

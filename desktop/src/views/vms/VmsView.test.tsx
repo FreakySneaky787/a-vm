@@ -8,6 +8,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: tauri.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: tauri.listen }));
 
 import { VmsView } from "./VmsView";
+import { REFRESH_MS } from "../../api/useLinkRefresh";
 import { ToastProvider } from "../../shell/toasts";
 
 const summary = (id: string, name: string, state: string, memory_mib = 2048) => ({
@@ -118,6 +119,45 @@ test("the_details_open_with_an_older_avmd_that_knows_no_snapshots", async () => 
   const details = screen.getByTestId("vm-details");
   await within(details).findByRole("heading", { name: "web" });
   expect(within(details).getByRole("button", { name: "Shut down" })).toBeTruthy();
+});
+
+test("a_running_vm_s_details_are_asked_for_again_without_starting_avmd", async () => {
+  const spy = vi.spyOn(globalThis, "setInterval");
+  const refresh = () =>
+    act(async () => spy.mock.calls.filter((c) => c[1] === REFRESH_MS).forEach((c) => (c[0] as () => void)()));
+  try {
+    const state = "running";
+    let used: object | undefined = undefined;
+    tauri.answer({
+      "vm.list": () => [summary("a1", "web", state)],
+      "vm.show": () => detail("a1", "web", state, 100, { screen_used: used }),
+    });
+    render(<View initial="a1" />);
+    await screen.findByRole("heading", { name: "web" });
+    expect(screen.queryByTestId("screen-used")).toBeNull();
+    used = { by: "codex 1.0", at_ms: 1 };
+    const before = tauri.callsOf("vm.show");
+    await refresh();
+    expect((await screen.findByTestId("screen-used")).textContent).toContain("codex 1.0");
+    expect(tauri.callsOf("vm.show")).toBe(before + 1);
+    expect(tauri.invoke).toHaveBeenLastCalledWith("avmd_call", { method: "vm.show", params: { vm: "a1" }, start: false });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("a_stopped_vm_s_details_are_not_asked_for_again", async () => {
+  const spy = vi.spyOn(globalThis, "setInterval");
+  try {
+    tauri.answer({ "vm.list": [summary("a1", "web", "stopped")], "vm.show": detail("a1", "web", "stopped") });
+    render(<View initial="a1" />);
+    await screen.findByRole("heading", { name: "web" });
+    const before = tauri.callsOf("vm.show");
+    await act(async () => spy.mock.calls.filter((c) => c[1] === REFRESH_MS).forEach((c) => (c[0] as () => void)()));
+    expect(tauri.callsOf("vm.show")).toBe(before);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 test("start_calls_avmd_and_disables_buttons_until_done", async () => {

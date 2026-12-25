@@ -2,7 +2,7 @@
 // The form's view of a suite model: lists as one item per line, exit codes
 // as `0` or `0, 2`, and empty optional fields left out, so the YAML that
 // `test.render` writes has no `expect: {}` or `env: {}` leftovers.
-import type { Env, EnvValue, OutputExpect, Step, Suite } from "../../api/suites";
+import type { Env, EnvValue, NetworkFault, OutputExpect, Step, Suite } from "../../api/suites";
 
 /** What New opens: the smallest suite that runs. */
 export const NEW_SUITE = `schema: 1
@@ -50,7 +50,7 @@ export function parseExitCode(text: string): number | number[] | undefined | nul
 }
 
 /** A whole number of seconds, or none. `null` for anything else. */
-export function parseSeconds(text: string): number | undefined | null {
+export function parseWholeNumber(text: string): number | undefined | null {
   const t = text.trim();
   if (t === "") return undefined;
   return /^\d+$/.test(t) ? Number(t) : null;
@@ -108,8 +108,9 @@ export function hasComments(text: string): boolean {
   return text.split(/\r?\n/).some((l) => /^\s*#/.test(l) || /\s#\s/.test(l.replace(/'[^']*'|"[^"]*"/g, "")));
 }
 
-/** How a step runs; the last five act on the VM (schema 2, `boot` schema 3). */
-export type StepKind = "script" | "run" | "serial" | "serial_matches" | "screenshot" | "keys" | "boot";
+/** How a step runs; all but the first two act on the VM (schema 2, `boot`
+ * schema 3, those after it schema 4). */
+export type StepKind = "script" | "run" | "serial" | "serial_matches" | "screenshot" | "keys" | "boot" | "network" | "power" | "login" | "open" | "input" | "shows";
 
 export function stepKind(step: Step): StepKind {
   if (step.serial !== undefined) return "serial";
@@ -117,26 +118,37 @@ export function stepKind(step: Step): StepKind {
   if (step.screenshot !== undefined) return "screenshot";
   if (step.keys !== undefined) return "keys";
   if (step.boot !== undefined) return "boot";
+  if (step.network !== undefined) return "network";
+  if (step.power !== undefined) return "power";
+  if (step.login !== undefined) return "login";
+  if (step.open !== undefined) return "open";
+  if (step.input !== undefined) return "input";
+  if (step.shows !== undefined) return "shows";
   return step.run !== undefined ? "run" : "script";
 }
 
-/** Whether a step acts on the VM, which needs suite schema 2 or 3. */
+/** Whether a step acts on the VM, which needs suite schema 2 or higher. */
 export function isVmStep(step: Step): boolean {
   return !["script", "run"].includes(stepKind(step));
+}
+
+/** Whether such a step can wait until the screen stands still. */
+export function canWait(kind: StepKind): boolean {
+  return kind === "screenshot" || kind === "keys" || kind === "input";
 }
 
 /** `step` turned into `kind`. Name, `when`, timeout and continue-on-
  * failure stay; a command's own fields go when it becomes a VM step. */
 export function withKind(step: Step, kind: StepKind): Step {
-  const { name, when, timeout_secs, continue_on_failure } = step;
-  const keep = { name, when, timeout_secs, continue_on_failure };
-  const command = step.script ?? (step.run ?? []).join(" ");
-  const commandFields = isVmStep(step) ? {} : { cwd: step.cwd, env: step.env, expect: step.expect };
+  const { name, when, on, timeout_secs, continue_on_failure, cwd, env, expect, when_still } = step;
+  const keep = { name, when, on, timeout_secs, continue_on_failure };
+  const command = step.script ?? (step.run ?? step.open ?? []).join(" ");
+  const words = command.trim() ? command.trim().split(/\s+/) : undefined;
   switch (kind) {
     case "script":
-      return prune({ ...keep, ...commandFields, script: command });
+      return prune({ ...keep, cwd, env, expect, script: command });
     case "run":
-      return prune({ ...keep, ...commandFields, run: command.trim() ? command.trim().split(/\s+/) : ["true"] });
+      return prune({ ...keep, cwd, env, expect, run: step.open ?? words ?? ["true"] });
     // The kind's own field is set after pruning: an empty one still says
     // what the step is.
     case "serial":
@@ -144,12 +156,36 @@ export function withKind(step: Step, kind: StepKind): Step {
     case "serial_matches":
       return { ...prune(keep), serial_matches: step.serial_matches ?? step.serial ?? "" };
     case "screenshot":
-      return { ...prune(keep), screenshot: step.screenshot ?? "" };
+      return { ...prune({ ...keep, when_still }), screenshot: step.screenshot ?? "" };
     case "keys":
-      return { ...prune({ ...keep, when_still: step.when_still }), keys: step.keys ?? [] };
+      return { ...prune({ ...keep, when_still }), keys: step.keys ?? [] };
     case "boot":
       return { ...prune({ name, when, timeout_secs }), boot: "disk" };
+    case "network":
+      return { ...prune(keep), network: step.network ?? "cut" };
+    case "power":
+      return { ...prune(keep), power: step.power ?? "cut" };
+    case "login":
+      return { ...prune(keep), login: "desktop" };
+    case "open":
+      return { ...prune({ ...keep, cwd, env }), open: step.open ?? step.run ?? words ?? [""] };
+    case "input":
+      return { ...prune({ ...keep, env, when_still }), input: step.input ?? [{ click: [] }] };
+    case "shows":
+      return { ...prune(keep), shows: step.shows ?? "" };
   }
+}
+
+/** What a `network` step does, as the form offers it. */
+export type NetworkChoice = "cut" | "slow" | "restore";
+
+export function networkChoice(n: NetworkFault): NetworkChoice {
+  return typeof n === "string" ? n : "slow";
+}
+
+/** A slow network to start from is one that people notice. */
+export function networkOf(choice: NetworkChoice): NetworkFault {
+  return choice === "slow" ? { delay_ms: 200 } : choice;
 }
 
 /** The keys of a space-separated list. */
@@ -157,13 +193,44 @@ export function keysOf(text: string): string[] {
   return text.split(/\s+/).filter((k) => k !== "");
 }
 
-/** The suite with the schema its steps need: 3 for a restart from the disk,
- * 2 for the other steps on the VM. A lower number stays otherwise, so suites
+/** The suite with the schema it needs: 4 for helpers, faults, sizes and what
+ * works on a desktop, 3 for a
+ * restart from the disk, 2 for the other steps on the VM. A lower number stays otherwise, so suites
  * that do not need more remain readable by older A-VMs. */
 export function withSchemaFor(suite: Suite): Suite {
   const steps = [...(suite.setup ?? []), ...suite.steps];
-  const needs = steps.some((s) => s.boot !== undefined) ? 3 : steps.some(isVmStep) ? 2 : 1;
+  const helpers = suite.helpers?.length || [...steps, ...(suite.artifacts ?? [])].some((x) => x.on !== undefined);
+  const faults = steps.some((s) => s.network !== undefined || s.power !== undefined);
+  const sizes = [...suite.targets, ...(suite.helpers ?? [])].some((v) => v.vcpus !== undefined || v.memory_mib !== undefined);
+  const desktop = steps.some((s) => ["login", "open", "input", "shows"].includes(stepKind(s)) || (s.screenshot !== undefined && s.when_still));
+  const needs = helpers || faults || sizes || desktop ? 4 : steps.some((s) => s.boot !== undefined) ? 3 : steps.some(isVmStep) ? 2 : 1;
   return suite.schema < needs ? { ...suite, schema: needs } : suite;
+}
+
+/** The suite with helper `index` called `name`. What names it goes along,
+ * unless the name is empty or another helper's: then it would end up on the
+ * wrong VM. */
+export function withHelperName(suite: Suite, index: number, name: string): Suite {
+  const all = suite.helpers ?? [];
+  const old = all[index]?.name;
+  const helpers = all.map((h, i) => (i === index ? { ...h, name } : h));
+  const others = all.filter((_, i) => i !== index).map((h) => h.name);
+  if (!name || others.includes(name) || (old !== undefined && others.includes(old))) return { ...suite, helpers };
+  const follow = <T extends { on?: string }>(x: T): T => (x.on === old ? { ...x, on: name } : x);
+  return prune({
+    ...suite,
+    helpers,
+    setup: suite.setup?.map(follow),
+    steps: suite.steps.map(follow),
+    artifacts: suite.artifacts?.map(follow),
+  }) as Suite;
+}
+
+/** A name that no helper has yet. */
+export function newHelperName(helpers: { name: string }[]): string {
+  let n = helpers.length + 1;
+  while (helpers.some((h) => h.name === `helper${n}`)) n += 1;
+  return `helper${n}`;
 }
 
 /** A new step is a command line in the guest's default shell. */
@@ -206,4 +273,11 @@ export function applyDetection(current: Suite | null, suggestion: Suite, mode: A
 
 export function emptySuite(): Suite {
   return { schema: 1, name: "", targets: [{ template: "" }], steps: [newStep()] };
+}
+
+export function moved<T>(list: T[], from: number, to: number): T[] {
+  const next = [...list];
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item!);
+  return next;
 }

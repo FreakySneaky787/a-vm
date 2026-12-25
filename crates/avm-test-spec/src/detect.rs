@@ -193,6 +193,7 @@ pub fn detect(view: &FolderView) -> Detection {
                 exclude: Vec::new(),
             }),
             targets: Vec::new(),
+            helpers: Vec::new(),
             env: BTreeMap::new(),
             setup,
             steps,

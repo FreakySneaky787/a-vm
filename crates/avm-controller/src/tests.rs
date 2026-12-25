@@ -13,6 +13,17 @@ use avm_storage::Store;
 
 use super::*;
 
+mod cuts;
+mod exports;
+mod find;
+mod from_vm;
+mod helpers;
+mod layers;
+mod login;
+mod results;
+mod screen;
+mod suite_screen;
+
 /// Records calls and writes a small file instead of running `qemu-img`.
 #[derive(Default)]
 struct FakeImages {
@@ -22,6 +33,10 @@ struct FakeImages {
     fail_call: Mutex<Option<&'static str>>,
     /// The snapshots inside each image: tag and content.
     tags: Mutex<Vec<(PathBuf, String, String)>>,
+    /// The overlays made: base and overlay.
+    overlays: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// So many more overlays can be made.
+    overlays_left: Mutex<Option<u32>>,
     /// Runs once in the middle of the next slow call.
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -112,8 +127,21 @@ impl DiskImages for Arc<FakeImages> {
         if let Some(e) = self.fail.lock().unwrap().clone() {
             return Err(e);
         }
+        if let Some(left) = self.overlays_left.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1).ok_or("no space left")?;
+        }
         assert!(base.is_file() && !target.exists());
-        std::fs::write(target, format!("overlay of {}", base.display())).map_err(|e| e.to_string())
+        self.overlays
+            .lock()
+            .unwrap()
+            .push((base.to_path_buf(), target.to_path_buf()));
+        // What `inspect` reports for it.
+        let info = serde_json::json!({
+            "format": "qcow2",
+            "virtual-size": size_bytes,
+            "backing-filename": base,
+        });
+        std::fs::write(target, info.to_string()).map_err(|e| e.to_string())
     }
 
     fn snapshot_tags(&self, path: &Path) -> std::result::Result<Vec<String>, String> {
@@ -180,6 +208,23 @@ impl DiskImages for Arc<FakeImages> {
         }
         result
     }
+
+    fn export(
+        &self,
+        source: &Path,
+        format: &str,
+        target: &Path,
+        progress: &mut dyn FnMut(f64) -> bool,
+    ) -> std::result::Result<(), String> {
+        self.slow(&format!("export {format}"))?;
+        assert!(!target.exists(), "an export must not overwrite");
+        std::fs::copy(source, target).map_err(|e| e.to_string())?;
+        if [0.0, 50.0, 100.0].into_iter().all(progress) {
+            return Ok(());
+        }
+        std::fs::remove_file(target).map_err(|e| e.to_string())?;
+        Err(avm_qemu::image::COPY_CANCELLED.into())
+    }
 }
 
 /// A guest channel whose answers the test scripts: `ssh` results are used
@@ -197,6 +242,26 @@ struct FakeChannel {
     input: SharedBuf,
     /// Sessions running now, and the most that ran at once.
     running: Arc<(AtomicU32, AtomicU32)>,
+    /// Whether the guest of a layer's build reports its seal (ADR-0038).
+    seals: Seals,
+    /// Uploads succeed, whatever `exec` says.
+    uploads_pass: Mutex<bool>,
+}
+
+/// `true` unless a test says otherwise.
+struct Seals(Mutex<bool>);
+
+impl Default for Seals {
+    fn default() -> Seals {
+        Seals(Mutex::new(true))
+    }
+}
+
+impl std::ops::Deref for Seals {
+    type Target = Mutex<bool>;
+    fn deref(&self) -> &Mutex<bool> {
+        &self.0
+    }
 }
 
 /// A byte buffer that a fake session's input writes into.
@@ -222,6 +287,10 @@ struct FakeExec {
     hang: bool,
     /// Ends only after this long.
     delay: Duration,
+    /// The output comes in pieces of this many bytes; 0: at once.
+    piece: usize,
+    /// Ends once this says so, with its exit code.
+    ends: Option<Arc<dyn Fn() -> Option<i32> + Send + Sync>>,
 }
 
 /// Set once the fake session is killed.
@@ -230,13 +299,18 @@ type Killed = Arc<(Mutex<bool>, std::sync::Condvar)>;
 /// Yields `data`, then (if `hang`) blocks until killed.
 struct FakePipe {
     data: std::io::Cursor<Vec<u8>>,
+    piece: usize,
     hang: bool,
     killed: Killed,
 }
 
 impl std::io::Read for FakePipe {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.data.read(buf)?;
+        let most = match self.piece {
+            0 => buf.len(),
+            piece => piece.min(buf.len()),
+        };
+        let n = self.data.read(&mut buf[..most])?;
         if n > 0 || !self.hang {
             return Ok(n);
         }
@@ -277,6 +351,7 @@ impl GuestProcess for FakeProcess {
         let pipe = |data: &Vec<u8>| -> Box<dyn std::io::Read + Send> {
             Box::new(FakePipe {
                 data: std::io::Cursor::new(data.clone()),
+                piece: self.exec.piece,
                 hang: self.exec.hang,
                 killed: Arc::clone(&self.killed),
             })
@@ -295,6 +370,13 @@ impl GuestProcess for FakeProcess {
         }
         if self.exec.hang || self.started.elapsed() < self.exec.delay {
             return Ok(None);
+        }
+        if let Some(ends) = &self.exec.ends {
+            let code = ends();
+            if code.is_some() {
+                self.end();
+            }
+            return Ok(code.map(Some));
         }
         self.end();
         Ok(Some(self.exec.code))
@@ -315,8 +397,37 @@ impl GuestChannel for Arc<FakeChannel> {
         self.spawned.lock().unwrap().push(command.clone());
         let now = self.running.0.fetch_add(1, Ordering::SeqCst) + 1;
         self.running.1.fetch_max(now, Ordering::SeqCst);
+        // A layer's build asks for two things besides its script.
+        let marker = command.args.iter().find(|a| a.starts_with("avm-sealed-"));
+        let exec = if let Some(marker) = marker {
+            let sealed = *self.seals.lock().unwrap();
+            FakeExec {
+                stdout: if sealed {
+                    format!("{marker}\n")
+                } else {
+                    String::new()
+                }
+                .into_bytes(),
+                code: Some(if sealed { 0 } else { 1 }),
+                ..FakeExec::default()
+            }
+        } else if command.args.iter().any(|a| a.contains("cloud-init status")) {
+            FakeExec {
+                code: Some(2),
+                ..FakeExec::default()
+            }
+        } else if *self.uploads_pass.lock().unwrap()
+            && command.args.iter().any(|a| a.contains("tar -x"))
+        {
+            FakeExec {
+                code: Some(0),
+                ..FakeExec::default()
+            }
+        } else {
+            self.exec.lock().unwrap().clone()
+        };
         Ok(Box::new(FakeProcess {
-            exec: self.exec.lock().unwrap().clone(),
+            exec,
             killed: Arc::default(),
             input: self.input.clone(),
             started: std::time::Instant::now(),
@@ -894,7 +1005,7 @@ fn store_is_reachable_for_tests() {
 
 // ---- Lifecycle (slice 5) ---------------------------------------------------
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use avm_domain::{Firmware, HostOs, HostSupport};
@@ -906,14 +1017,35 @@ struct FakeMachineState {
     exited: Option<String>,
     status: String,
     killed: bool,
+    /// ... without being told to quit.
+    power_cut: bool,
     /// The guest powers off when the power button is pressed.
     obeys_powerdown: bool,
     /// ... and QEMU then exits without the test's help.
     powers_off: bool,
+    /// QEMU dies instead when the power button is pressed.
+    dies: bool,
     /// What a screenshot shows.
     screen: Vec<u8>,
+    /// What the next screenshots show, before `screen`.
+    next_screens: VecDeque<Vec<u8>>,
+    /// QEMU makes no picture.
+    broken_screen: bool,
     /// The keys pressed.
     keys: Vec<String>,
+    /// What the mouse and the keyboard did.
+    input: Vec<avm_vm::InputEvent>,
+    /// What the screen shows once the pointer is in the lower right corner.
+    uncovered: Option<Vec<u8>>,
+    /// How long QEMU takes for a picture.
+    slow_screen: Duration,
+    /// The guest powers off at the first click.
+    click_powers_off: bool,
+    /// Takes only a few keys, so that a build does not press one for a
+    /// minute at a boot prompt that is not there.
+    few_keys: bool,
+    /// Windows' login screen, which the keyboard changes.
+    login: Option<login::LoginScreen>,
 }
 
 type MachineHandle = Arc<Mutex<FakeMachineState>>;
@@ -927,7 +1059,9 @@ impl Machine for FakeMachine {
     fn next_event(&mut self, timeout: Duration) -> Option<MachineEvent> {
         let event = self.0.lock().unwrap().events.pop_front();
         if event.is_none() {
-            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            // QEMU's control socket has a read timeout of its own: even a
+            // look without waiting takes a while.
+            std::thread::sleep(timeout.clamp(Duration::from_millis(2), Duration::from_millis(5)));
         }
         event
     }
@@ -944,7 +1078,9 @@ impl Machine for FakeMachine {
     }
     fn powerdown(&mut self) -> std::result::Result<(), String> {
         let mut m = self.0.lock().unwrap();
-        if m.obeys_powerdown {
+        if m.dies {
+            m.exited = Some("exit code: 1".into());
+        } else if m.obeys_powerdown {
             m.events.push_back(MachineEvent::Shutdown {
                 guest: true,
                 reboot: false,
@@ -966,10 +1102,51 @@ impl Machine for FakeMachine {
             _ => {}
         }
         m.keys.push(qcode.to_owned());
+        if m.few_keys && m.keys.len() > 2 {
+            return Err("no more keys".into());
+        }
+        Ok(())
+    }
+    fn input(&mut self, events: &[avm_vm::InputEvent]) -> std::result::Result<(), String> {
+        let mut m = self.0.lock().unwrap();
+        m.input.extend_from_slice(events);
+        let corner = |e: &avm_vm::InputEvent| match e {
+            avm_vm::InputEvent::Pointer { x, y } => *x > 32_000 && *y > 32_000,
+            _ => false,
+        };
+        if events.iter().any(corner)
+            && let Some(screen) = m.uncovered.take()
+        {
+            m.screen = screen;
+        }
+        if let Some(login) = &mut m.login {
+            login.input(events);
+            m.screen = login.picture();
+        }
+        let released = avm_vm::InputEvent::Button {
+            button: "left",
+            down: false,
+        };
+        if m.click_powers_off && events.contains(&released) {
+            m.events.push_back(MachineEvent::Shutdown {
+                guest: true,
+                reboot: false,
+                reason: "guest-shutdown".into(),
+            });
+            m.status = "shutdown".into();
+            m.exited = Some("exit code: 0".into());
+        }
         Ok(())
     }
     fn screendump(&mut self, path: &std::path::Path) -> std::result::Result<(), String> {
-        let screen = self.0.lock().unwrap().screen.clone();
+        let mut m = self.0.lock().unwrap();
+        if m.broken_screen {
+            return Err("no surface".into());
+        }
+        let screen = m.next_screens.pop_front().unwrap_or(m.screen.clone());
+        let slow = m.slow_screen;
+        drop(m);
+        std::thread::sleep(slow);
         std::fs::write(path, screen).map_err(|e| e.to_string())
     }
     fn exited(&mut self) -> Option<String> {
@@ -986,6 +1163,10 @@ impl Machine for FakeMachine {
         m.exited = Some("killed".into());
         Ok("killed".into())
     }
+    fn cut_power(&mut self) -> std::result::Result<String, String> {
+        self.0.lock().unwrap().power_cut = true;
+        self.kill()
+    }
     fn log_tail(&self) -> String {
         "qemu-system-x86_64: fake failure".into()
     }
@@ -998,6 +1179,7 @@ struct FakeBackend {
     fail: Mutex<Option<String>>,
     obeys_powerdown: Mutex<bool>,
     powers_off: Mutex<bool>,
+    dies: Mutex<bool>,
     /// How a template build boot ends: `Some(true)` prints the sealed
     /// marker and powers off, `Some(false)` powers off without it, `None`
     /// never ends.
@@ -1006,6 +1188,9 @@ struct FakeBackend {
     windows_setup: Mutex<Option<FakeWindowsSetup>>,
     /// A guest reboot ends the machine (WHPX).
     relaunches: Mutex<bool>,
+    /// That many starts of a build from a template or a VM end with a guest
+    /// reboot.
+    layer_reboots: Mutex<u32>,
     /// The answer files the Windows builds were started with.
     answer_files: Mutex<Vec<String>>,
     /// What a live ISO's VM prints on its serial port at once.
@@ -1020,6 +1205,16 @@ struct FakeBackend {
     /// A live ISO with a serial console login: the fake guest on the
     /// second serial line.
     live_login: Mutex<Option<FakeLogin>>,
+    /// What the VMs of test runs show, and what before it.
+    run_screen: Mutex<Vec<u8>>,
+    run_screens: Mutex<VecDeque<Vec<u8>>>,
+    run_broken_screen: Mutex<bool>,
+    /// The login screen of the next VM of a test run.
+    run_login: Mutex<Option<login::LoginScreen>>,
+    /// ... which shows this once the pointer is in the lower right corner.
+    run_uncovered: Mutex<Option<Vec<u8>>>,
+    /// ... which powers off at the first click.
+    click_powers_off: Mutex<bool>,
 }
 
 /// A live system with a getty on `ttyS1` once its kernel line was edited.
@@ -1218,15 +1413,30 @@ impl avm_vm::Backend for FakeBackend {
         if let Some(e) = self.fail.lock().unwrap().clone() {
             return Err(e);
         }
+        std::fs::create_dir_all(&request.run_dir).unwrap();
         let mut state = FakeMachineState {
             status: "running".into(),
             obeys_powerdown: *self.obeys_powerdown.lock().unwrap(),
             powers_off: *self.powers_off.lock().unwrap(),
+            dies: *self.dies.lock().unwrap(),
             ..FakeMachineState::default()
         };
+        if request.vm_dir.ends_with("build") && self.build_seals.lock().unwrap().is_none() {
+            let mut reboots = self.layer_reboots.lock().unwrap();
+            if *reboots > 0 {
+                *reboots -= 1;
+                state.events.push_back(MachineEvent::Shutdown {
+                    guest: true,
+                    reboot: true,
+                    reason: "guest-reset".into(),
+                });
+                state.exited = Some("exit code: 0".into());
+            }
+        }
         if let Some(volume) = &request.setup_volume
             && let Some(setup) = self.windows_setup.lock().unwrap().as_mut()
         {
+            state.few_keys = true;
             std::fs::create_dir_all(&request.vm_dir).unwrap();
             self.answer_files
                 .lock()
@@ -1321,6 +1531,19 @@ impl avm_vm::Backend for FakeBackend {
             if *self.live_exits.lock().unwrap() {
                 state.status = "shutdown".into();
                 state.exited = Some("exit code: 1".into());
+            }
+        }
+        if request.config.name.starts_with("run-") {
+            if let screen @ [_, ..] = &**self.run_screen.lock().unwrap() {
+                state.screen = screen.to_vec();
+            }
+            state.next_screens = std::mem::take(&mut *self.run_screens.lock().unwrap());
+            state.broken_screen = *self.run_broken_screen.lock().unwrap();
+            state.click_powers_off = *self.click_powers_off.lock().unwrap();
+            state.uncovered = self.run_uncovered.lock().unwrap().take();
+            if let Some(login) = self.run_login.lock().unwrap().take() {
+                state.screen = login.picture();
+                state.login = Some(login);
             }
         }
         let handle = Arc::new(Mutex::new(state));
@@ -2344,6 +2567,13 @@ fn template_req(name: &str, image: &Path) -> CreateTemplate {
         ready_text: None,
         login_user: None,
         login_password: None,
+        from: None,
+        from_vm: None,
+        setup: None,
+        shell: None,
+        vcpus: None,
+        memory_mib: None,
+        disk_size_bytes: None,
     }
 }
 
@@ -2725,6 +2955,8 @@ fn reopening_fails_unfinished_template_builds() {
             config: avm_domain::VmConfig::with_defaults("half", GuestOs::Linux),
             guest_user: "avm".into(),
             source: "test".into(),
+            parent_id: None,
+            setup_sha256: None,
         })
         .unwrap();
     drop(store);
@@ -3560,6 +3792,13 @@ fn windows_req(name: &str, iso: &Path) -> CreateTemplate {
         ready_text: None,
         login_user: None,
         login_password: None,
+        from: None,
+        from_vm: None,
+        setup: None,
+        shell: None,
+        vcpus: None,
+        memory_mib: None,
+        disk_size_bytes: None,
     }
 }
 
@@ -3727,28 +3966,36 @@ fn running_windows_guest(tag: &str) -> Env {
     env
 }
 
-/// The script a Windows guest got: the first line of the session's input.
-/// Returns it and the rest of the input.
-fn windows_script(env: &Env) -> (String, Vec<u8>) {
-    let input = env.channel.input.0.lock().unwrap().clone();
-    let end = input
-        .iter()
-        .position(|&b| b == b'\n')
-        .expect("a header line");
-    let line = std::str::from_utf8(&input[..end]).unwrap();
-    let script = avm_guest::encoding::base64_decode(line).unwrap();
-    (
-        String::from_utf8(script).unwrap(),
-        input[end + 1..].to_vec(),
-    )
+/// The values a Windows guest got with its script, by name, and the rest of
+/// the session's input.
+fn windows_values(env: &Env) -> (BTreeMap<String, String>, Vec<u8>) {
+    values_in(&env.channel.input.0.lock().unwrap())
 }
 
-/// A value as the generated script embeds it.
-fn ps(value: &str) -> String {
-    format!(
-        "(D '{}')",
-        avm_guest::encoding::base64_encode(value.as_bytes())
-    )
+fn values_in(input: &[u8]) -> (BTreeMap<String, String>, Vec<u8>) {
+    let mut lines = input.splitn(3, |&b| b == b'\n');
+    let _script = lines.next().unwrap();
+    let values = lines.next().expect("a line with the values");
+    let values = values_of(std::str::from_utf8(values).unwrap());
+    (values, lines.next().unwrap_or_default().to_vec())
+}
+
+/// The values of each script, where the guest got one after the other and
+/// nothing else.
+fn values_of_each(env: &Env) -> Vec<BTreeMap<String, String>> {
+    let input = env.channel.input.0.lock().unwrap().clone();
+    let lines: Vec<&str> = std::str::from_utf8(&input).unwrap().lines().collect();
+    lines.chunks(2).map(|two| values_of(two[1])).collect()
+}
+
+/// The values on one line: `name:base64 name:base64`.
+fn values_of(line: &str) -> BTreeMap<String, String> {
+    let one = |one: &str| {
+        let (name, value) = one.split_once(':').expect("name:value");
+        let value = avm_guest::encoding::base64_decode(value).unwrap();
+        (name.to_owned(), String::from_utf8(value).unwrap())
+    };
+    line.split(' ').map(one).collect()
 }
 
 #[test]
@@ -3770,16 +4017,12 @@ fn windows_guest_commands_arrive_on_stdin() {
     let cmd = env.channel.spawned.lock().unwrap()[0].clone();
     assert_eq!(cmd.program, "powershell.exe");
     assert_eq!(cmd.args[cmd.args.len() - 2], "-EncodedCommand");
-    let (script, rest) = windows_script(&env);
+    let (values, rest) = windows_values(&env);
     assert!(rest.is_empty());
-    assert!(
-        script.contains(&format!("$prog = {}", ps("cmd.exe"))),
-        "{script}"
-    );
-    assert!(script.contains(&format!("$cmdArgs = {}", ps(r#"/d /c "echo %X%""#))));
-    assert!(script.contains(&format!("$cwd = {}", ps(r"C:\work"))));
-    assert!(script.contains(&format!("$envs[{}] = {}", ps("X"), ps("a b"))));
-    assert!(script.ends_with(avm_guest::WINDOWS_EXEC_WRAPPER));
+    assert_eq!(values["prog"], "cmd.exe");
+    assert_eq!(values["cmdArgs"], r#"/d /c "echo %X%""#);
+    assert_eq!(values["cwd"], r"C:\work");
+    assert_eq!(values["env.X"], "a b");
     let detail = env.ctl.audit(1).unwrap()[0].detail.clone().unwrap();
     assert!(
         detail.contains("program \"cmd.exe\", 3 argument(s)"),
@@ -3797,13 +4040,9 @@ fn scripts_run_in_the_guests_own_shell() {
     let mut req = exec_req("Get-Date; $env:SECRET", &[]);
     req.shell = Some(ExecShell::Powershell);
     env.ctl.exec_guest(CLI, &req, &mut |_| true).unwrap();
-    let (script, _) = windows_script(&env);
-    assert!(script.contains(&format!(
-        "$script = {}",
-        ps(&avm_guest::windows_powershell_script(
-            "Get-Date; $env:SECRET"
-        ))
-    )));
+    let (values, _) = windows_values(&env);
+    let text = avm_guest::windows_powershell_script("Get-Date; $env:SECRET");
+    assert_eq!(values["script"], text);
     // The script is not audited, like arguments.
     let detail = env.ctl.audit(1).unwrap()[0].detail.clone().unwrap();
     assert!(
@@ -3864,12 +4103,9 @@ fn guest_exec_takes_bash_in_both_families() {
         ..FakeExec::default()
     };
     win.ctl.exec_guest(CLI, &req, &mut |_| true).unwrap();
-    let (script, _) = windows_script(&win);
+    let (values, _) = windows_values(&win);
     let body = avm_guest::windows_bash_script("echo \"$BASH_VERSION\"");
-    assert!(
-        script.contains(&format!("$script = {}", ps(&body))),
-        "{script}"
-    );
+    assert_eq!(values["script"], body);
 }
 
 #[test]
@@ -3882,12 +4118,9 @@ fn powershell_commands_stop_on_errors() {
     let mut req = exec_req("cargo test", &[]);
     req.shell = Some(ExecShell::Powershell);
     win.ctl.exec_guest(CLI, &req, &mut |_| true).unwrap();
-    let (script, _) = windows_script(&win);
+    let (values, _) = windows_values(&win);
     let body = avm_guest::windows_powershell_script("cargo test");
-    assert!(
-        script.contains(&format!("$script = {}", ps(&body))),
-        "{script}"
-    );
+    assert_eq!(values["script"], body);
 }
 
 #[test]
@@ -3909,12 +4142,9 @@ fn windows_guest_transfers_use_tar_exe() {
     };
     let r = env.ctl.upload_to_guest(CLI, &up, &mut no_progress).unwrap();
     assert_eq!((r.files, r.directories), (1, 1));
-    let (script, stream) = windows_script(&env);
-    assert!(
-        script.contains(&format!("$parent = {}", ps(r"C:\Users\avm"))),
-        "{script}"
-    );
-    assert!(script.contains(&format!("$tarArgs = {}", ps(r"-x -f - -C C:\Users\avm"))));
+    let (values, stream) = windows_values(&env);
+    assert_eq!(values["parent"], r"C:\Users\avm");
+    assert_eq!(values["tarArgs"], r"-x -f - -C C:\Users\avm");
     // After the header comes the tar stream, its entries under the new name.
     let mut names = Vec::new();
     avm_guest::tar::Reader::new(&mut &stream[..])
@@ -3953,13 +4183,10 @@ fn windows_guest_transfers_use_tar_exe() {
         .download_from_guest(CLI, &down, &mut no_progress)
         .unwrap();
     assert_eq!(std::fs::read(src.join("copy/b.txt")).unwrap(), b"beta");
-    let (script, rest) = windows_script(&env);
+    let (values, rest) = windows_values(&env);
     assert!(rest.is_empty());
-    assert!(
-        script.contains(&format!("$path = {}", ps(r"build\out"))),
-        "{script}"
-    );
-    assert!(script.contains(&format!("$tarArgs = {}", ps(r"-c -f - -C build -- out"))));
+    assert_eq!(values["path"], r"build\out");
+    assert_eq!(values["tarArgs"], "-c -f - -C build -- out");
     std::fs::remove_dir_all(&src).unwrap();
 }
 
@@ -3985,6 +4212,8 @@ impl Env {
                 config: avm_domain::VmConfig::with_defaults(name, os),
                 guest_user: "avm".into(),
                 source: "test".into(),
+                parent_id: None,
+                setup_sha256: None,
             })
             .unwrap();
         if ready {
@@ -4037,6 +4266,7 @@ fn suites_validate_against_templates_and_the_project_dir() {
         )
         .unwrap();
     assert!(check.valid, "{check:?}");
+    assert!(check.notes.is_empty());
     assert_eq!(check.name.as_deref(), Some("wc"));
     assert!(check.spec_hash.as_ref().unwrap().starts_with("sha256:"));
     assert_eq!(
@@ -4080,6 +4310,21 @@ fn suites_validate_against_templates_and_the_project_dir() {
         )
         .unwrap();
     assert!(check.valid, "{check:?}");
+    // A note does not make a suite invalid.
+    let check = env
+        .ctl
+        .validate_suite(
+            CLI,
+            &ValidateSuite {
+                yaml: Some(format!("{SUITE}artifacts: [{{path: out.txt}}]\n")),
+                base_dir: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(check.valid, "{check:?}");
+    assert_eq!(check.notes[0].path, "artifacts[0].path");
+    assert!(serde_json::to_value(&check).unwrap()["notes"].is_array());
     // `path: .` is the suite's directory itself.
     let check = env
         .ctl
@@ -4206,7 +4451,7 @@ fn record_run(env: &Env, template: &TemplateView) -> String {
         .insert_run(&avm_storage::NewRun {
             suite_name: "wc".into(),
             spec_hash: format!("sha256:{}", "ab".repeat(32)),
-            spec_json: "{}".into(),
+            spec_json: r#"{"schema":1,"name":"s","targets":[],"steps":[]}"#.into(),
             suite_file: None,
             project_dir: None,
             mode: avm_domain::RunMode::Ephemeral,
@@ -4219,6 +4464,7 @@ fn record_run(env: &Env, template: &TemplateView) -> String {
                 template_sha512: None,
                 vm_id: None,
                 vm_name: None,
+                helpers: Vec::new(),
             }],
         })
         .unwrap()
@@ -4234,7 +4480,7 @@ fn run_vms_are_hidden_protected_and_removed_without_a_trace() {
 
     // The engine passes the caller who submitted the run (here an MCP client).
     let mcp = &Caller::of(ClientKind::Mcp);
-    let vm = env.ctl.create_run_vm(mcp, &run, 0).unwrap();
+    let vm = env.ctl.create_run_vm(mcp, &run, 0, None).unwrap();
     assert_eq!(vm.config.name, format!("run-{}-0-Debian-13", &run[..8]));
     assert_eq!(vm.run_id.as_deref(), Some(run.as_str()));
     assert!(vm.config.guest.is_some() && vm.not_ready.is_empty());
@@ -4242,7 +4488,7 @@ fn run_vms_are_hidden_protected_and_removed_without_a_trace() {
     assert_eq!(target.vm_id.as_deref(), Some(vm.id.as_str()));
     assert_eq!(target.vm_name.as_deref(), Some(vm.config.name.as_str()));
     // One VM per target.
-    let err = env.ctl.create_run_vm(CLI, &run, 0).unwrap_err();
+    let err = env.ctl.create_run_vm(CLI, &run, 0, None).unwrap_err();
     assert!(matches!(err, ControllerError::Conflict(_)), "{err}");
 
     // Hidden from the list unless asked for; visible by name.
@@ -4317,7 +4563,7 @@ fn a_kept_run_vm_is_free_once_its_run_has_ended() {
     let env = Env::new("runkp");
     let t = env.build_template("debian", true);
     let run = record_run(&env, &t);
-    let vm = env.ctl.create_run_vm(CLI, &run, 0).unwrap();
+    let vm = env.ctl.create_run_vm(CLI, &run, 0, None).unwrap();
     {
         let mut store = env.ctl.store();
         store.set_target_preserved(&run, 0).unwrap();
@@ -4326,7 +4572,7 @@ fn a_kept_run_vm_is_free_once_its_run_has_ended() {
             .unwrap();
     }
     // An ended run gets no new VM.
-    let err = env.ctl.create_run_vm(CLI, &run, 0).unwrap_err();
+    let err = env.ctl.create_run_vm(CLI, &run, 0, None).unwrap_err();
     assert!(matches!(err, ControllerError::Conflict(_)), "{err}");
     // Its kept VM stays hidden, but the user may now use and delete it.
     assert!(env.ctl.list_vms(false).unwrap().is_empty());
@@ -4364,13 +4610,21 @@ fn run_env(tag: &str, code: i32) -> Env {
         code: Some(code),
         hang: false,
         delay: Duration::ZERO,
+        piece: 0,
+        ends: None,
     };
     // The free space of the test's temp dir is the host's (a small /tmp
     // tmpfs under WSL had 7.7 GiB, below the 10 GiB default), so runs here
-    // must not wait for disk space.
-    env.ctl
-        .set_setting(CLI, "min_free_disk", &0u64.into())
-        .unwrap();
+    // must not wait for disk space. The ceilings for memory and processors
+    // default to the host's, too: a target with a helper does not fit into
+    // half of an 8 GiB machine.
+    for (key, value) in [
+        ("min_free_disk", 0u64),
+        ("max_guest_ram", 1 << 40),
+        ("max_vcpus", 1024),
+    ] {
+        env.ctl.set_setting(CLI, key, &value.into()).unwrap();
+    }
     env
 }
 
@@ -4749,7 +5003,7 @@ fn reopening_ends_unfinished_runs_and_removes_their_vms() {
             .insert_run(&avm_storage::NewRun {
                 suite_name: "s".into(),
                 spec_hash: format!("sha256:{}", "ab".repeat(32)),
-                spec_json: "{}".into(),
+                spec_json: r#"{"schema":1,"name":"s","targets":[],"steps":[]}"#.into(),
                 suite_file: None,
                 project_dir: None,
                 mode: avm_domain::RunMode::Ephemeral,
@@ -4762,6 +5016,7 @@ fn reopening_ends_unfinished_runs_and_removes_their_vms() {
                     template_sha512: None,
                     vm_id: None,
                     vm_name: None,
+                    helpers: Vec::new(),
                 }],
             })
             .unwrap();
@@ -4769,7 +5024,7 @@ fn reopening_ends_unfinished_runs_and_removes_their_vms() {
             .store()
             .set_run_state(&run.id, RunState::Running, None)
             .unwrap();
-        let vm = env.ctl.create_run_vm(CLI, &run.id, 0).unwrap();
+        let vm = env.ctl.create_run_vm(CLI, &run.id, 0, None).unwrap();
         runs.push((run.id, vm.id));
     }
     let (ctl, _) = Controller::open(
@@ -4822,12 +5077,6 @@ fn the_scheduler_keeps_to_max_concurrent_runs() {
             .set_setting(CLI, "max_concurrent_runs", &limit.into())
             .unwrap();
         assert!(s.set);
-        // Only the job limit may decide: the memory and vCPU defaults come
-        // from the host, and a small one (a CI guest with 8 GiB has a
-        // default `max_guest_ram` under 4 GiB) would hold the second job.
-        for (key, value) in [("max_guest_ram", 1u64 << 40), ("max_vcpus", 1024)] {
-            env.ctl.set_setting(CLI, key, &value.into()).unwrap();
-        }
         let (run, events) = run_suite(&env, TWO_TARGETS, false);
         assert_eq!(run.state, RunState::Passed, "{run:#?}");
         let most = env.channel.running.1.load(Ordering::SeqCst);
@@ -4871,7 +5120,8 @@ fn settings_are_listed_set_reset_and_audited() {
             "max_vcpus",
             "max_guest_ram",
             "min_free_disk",
-            "max_artifact_bytes"
+            "max_artifact_bytes",
+            "keep_runs"
         ]
     );
     assert!(list.iter().all(|s| !s.set && s.value == s.default));
@@ -5292,6 +5542,68 @@ steps:
     assert!(!audit.contains("s3cr3t"));
 }
 
+/// `keep_runs`: older runs go at the end of a run, never one whose VM is
+/// still there.
+#[test]
+fn only_the_newest_runs_are_kept_if_the_user_says_so() {
+    let env = run_env("rkeep", 3);
+    let ids = |env: &Env| -> Vec<String> {
+        let runs = env.ctl.list_runs(None).unwrap();
+        runs.into_iter().map(|r| r.id).collect()
+    };
+    let (with_vm, _) = run_suite(&env, RUN_SUITE, true);
+    let old: Vec<RunView> = (0..3)
+        .map(|_| run_suite(&env, RUN_SUITE, false).0)
+        .collect();
+    // Without the setting, all stay.
+    assert_eq!(ids(&env).len(), 4);
+
+    // Changing it deletes nothing yet: that would be a surprise.
+    env.ctl.set_setting(CLI, "keep_runs", &2u64.into()).unwrap();
+    assert_eq!(ids(&env).len(), 4);
+    let (new, _) = run_suite(&env, RUN_SUITE, false);
+    let stay = [&new.id, &old[2].id, &with_vm.id].map(String::clone);
+    assert_eq!(ids(&env), stay);
+    assert!(new.dir.is_dir() && old[2].dir.is_dir() && with_vm.dir.is_dir());
+    assert!(!old[0].dir.exists() && !old[1].dir.exists());
+
+    // It is in the audit log, as something `avmd` did.
+    let deleted: Vec<_> = env
+        .ctl
+        .audit(100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == "test.delete")
+        .map(|e| (e.client, e.target.unwrap(), e.ok))
+        .collect();
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+    for run in &old[..2] {
+        let target = format!("run:{}", run.id);
+        assert!(deleted.contains(&(ClientKind::Avmd, target, true)));
+    }
+}
+
+/// The run that just ended stays, even if others started later.
+#[test]
+fn a_run_is_not_deleted_at_its_own_end() {
+    let env = run_env("rkeeo", 0);
+    env.ctl.set_setting(CLI, "keep_runs", &1u64.into()).unwrap();
+    // The first run still works while the second one starts and ends.
+    let debian = env.ctl.show_template("debian").unwrap();
+    let begun = record_run(&env, &debian);
+    let (second, _) = run_suite(&env, RUN_SUITE, false);
+    std::thread::sleep(Duration::from_millis(5));
+    env.ctl
+        .store()
+        .set_run_state(&begun, avm_domain::RunState::Passed, None)
+        .unwrap();
+    env.ctl.tidy_runs();
+    let left = env.ctl.list_runs(None).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, begun);
+    assert!(!second.dir.exists());
+}
+
 #[test]
 fn ended_runs_can_be_deleted_but_not_with_a_kept_vm() {
     let env = run_env("rdel", 3);
@@ -5466,6 +5778,7 @@ fn recovery_leaves_the_vm_of_a_persistent_run_alone() {
                 template_sha512: None,
                 vm_id: Some(vm.clone()),
                 vm_name: Some("mine".into()),
+                helpers: Vec::new(),
             }],
         })
         .unwrap();
@@ -6253,13 +6566,9 @@ fn a_windows_guest_password_is_set_by_the_bootstrap() {
     let cmd = env.channel.spawned.lock().unwrap()[0].clone();
     assert_eq!(cmd.program, "powershell.exe");
     assert!(!cmd.args.join(" ").contains("word"));
-    let (script, rest) = windows_script(&env);
+    let (values, rest) = windows_values(&env);
     assert!(rest.is_empty());
-    assert!(
-        script.contains(&format!("$password = {}", ps("Pa$$'word"))),
-        "{script}"
-    );
-    assert!(script.contains("Set-LocalUser -Name $user -Password $secret"));
+    assert_eq!(values["password"], "Pa$$'word");
 }
 
 #[test]
@@ -6316,6 +6625,13 @@ fn iso_req(name: &str, iso: &Path) -> CreateTemplate {
         ready_text: Some("done failed=0".into()),
         login_user: None,
         login_password: None,
+        from: None,
+        from_vm: None,
+        setup: None,
+        shell: None,
+        vcpus: None,
+        memory_mib: None,
+        disk_size_bytes: None,
     }
 }
 
@@ -6645,7 +6961,7 @@ fn a_run_uses_another_template_in_place_of_the_suite_s() {
     let refused = |t: &[(&str, &str)]| submit(t).unwrap_err().to_string();
     let err = refused(&[("isoo", "simple-os")]);
     assert!(
-        err.contains("no target of the suite uses template \"isoo\""),
+        err.contains("nothing in the suite uses template \"isoo\""),
         "{err}"
     );
     let err = refused(&[("iso", "gone")]);
@@ -6807,6 +7123,11 @@ fn screenshots_and_serial_log_land_with_the_artifacts() {
     );
     let serial = std::fs::read_to_string(dir.join("serial.log")).unwrap();
     assert!(serial.contains("done failed=0"), "{serial}");
+    let report = std::fs::read_to_string(run.dir.join("report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let listed = report["targets"][0]["artifacts"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].as_str().unwrap().ends_with("/serial.log"));
     let keys = env.backend.last_machine().lock().unwrap().keys.clone();
     assert!(
         keys.ends_with(&["esc".to_owned(), "f2".to_owned()]),
@@ -6901,7 +7222,7 @@ fn commands_on_an_iso_target_are_refused_before_the_run() {
     assert!(
         messages.iter().any(|m| m.contains(
             "target \"os\" is ISO template \"simple-os\" without a login: it runs serial, \
-             screenshot and keys steps only (step \"build\")"
+             screenshot, keys, shows and input steps only (step \"build\")"
         )),
         "{messages:?}"
     );

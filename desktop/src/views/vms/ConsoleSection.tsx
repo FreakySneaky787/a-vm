@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { appUrl, consoles } from "../../api/console";
 import type { VmDetail } from "../../api/types";
+import { formatTime } from "../format";
 import { vmTexts } from "./texts";
 
 const t = vmTexts.console;
@@ -145,6 +146,9 @@ export function ConsoleSection({ vm, autoOpen = false }: { vm: VmDetail; autoOpe
         </p>
       )}
       {!live && <p className="muted">{t.notRunning}</p>}
+      {live && vm.screen_used && (
+        <p data-testid="screen-used">{t.usedBy(vm.screen_used.by, formatTime(vm.screen_used.at_ms))}</p>
+      )}
       {live && (
         <div className="toolbar">
           {mode.kind === "embedded" ? (

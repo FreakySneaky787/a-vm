@@ -16,12 +16,14 @@
 //! - The VM is deleted afterwards, unless the target failed or errored and
 //!   the plan preserves it. A cancelled target's VM is always deleted.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use avm_domain::{StepResult, TargetState};
+use avm_test_spec::PowerFault;
 
 use crate::assert::{Assertion, Kept, check_output, file_check, first_failure};
-use crate::plan::{Phase, PlannedStep, TargetPlan, Upload};
+use crate::plan::{Command, Phase, PlannedArtifact, PlannedStep, TargetPlan, Upload};
 
 /// How long a new VM's guest gets to become ready.
 pub const READY_TIMEOUT_SECS: u32 = 600;
@@ -46,11 +48,14 @@ pub struct ExecDone {
 /// infrastructure failure, explained in one line. Long operations end
 /// early once [`RunDriver::cancelled`] is true.
 pub trait RunDriver {
-    /// Creates the target's VM.
+    /// Creates the target's VM, with its helpers. This and the operations
+    /// below act on all of them, unless a step or an artifact names one.
     fn create_vm(&mut self) -> Result<(), String>;
     fn start_vm(&mut self) -> Result<(), String>;
     fn wait_ready(&mut self, timeout_secs: u32) -> Result<(), String>;
     fn upload(&mut self, upload: &Upload, timeout_secs: u32) -> Result<(), String>;
+    /// Has every VM write to its disk what it holds only in memory.
+    fn flush(&mut self, timeout_secs: u32) -> Result<(), String>;
     /// Runs a step for at most `timeout_secs`, passing its output on as it
     /// comes.
     fn exec(
@@ -62,7 +67,12 @@ pub trait RunDriver {
     /// Whether a guest path exists, relative to the step's directory.
     fn file_exists(&mut self, step: &PlannedStep, path: &str) -> Result<bool, String>;
     /// Downloads artifact number `index` (its place in the plan).
-    fn download(&mut self, index: usize, path: &str, timeout_secs: u32) -> Result<(), String>;
+    fn download(
+        &mut self,
+        index: usize,
+        artifact: &PlannedArtifact,
+        timeout_secs: u32,
+    ) -> Result<(), String>;
     /// Stops the VM. A VM that is kept powers off cleanly (by force if it
     /// does not); one that is deleted next is stopped at once.
     fn stop_vm(&mut self, keep: bool) -> Result<(), String>;
@@ -221,11 +231,14 @@ fn run_step(
         );
     };
     if !step.command.runs_in_guest() {
-        // Serial, screenshot and keys steps pass or fail by themselves.
+        // These pass or fail by themselves, and say why.
         let (result, message) = if code == 0 {
             (StepResult::Pass, None)
         } else {
-            (StepResult::Fail, Some(format!("ended with code {code}")))
+            let said = String::from_utf8_lossy(&stderr.bytes);
+            let why = said.lines().find_map(|l| l.strip_prefix("A-VM: "));
+            let why = why.map_or_else(|| format!("ended with code {code}"), str::to_owned);
+            (StepResult::Fail, Some(why))
         };
         let outcome = StepOutcome {
             result,
@@ -332,11 +345,23 @@ pub fn run_target(
         {
             error = blame(format!("cannot upload the project: {e}"), driver);
         }
+        // What the guest wrote for A-VM a moment ago must not go with the
+        // power: without its keys the VM would never be ready again.
+        let loses_power = |s: &PlannedStep| matches!(s.command, Command::Power(PowerFault::Cut));
+        if error.is_none()
+            && !driver.cancelled()
+            && plan.steps.iter().any(loses_power)
+            && let Err(e) = driver.flush(clock.cap(u32::MAX))
+        {
+            error = blame(format!("cannot prepare for a power failure: {e}"), driver);
+        }
     }
 
     // Steps run while nothing has stopped them; the rest are skipped, or
     // cancelled after a cancel.
     let mut halted = !ready || error.is_some();
+    // The VMs that no artifact can come from, and why.
+    let mut gone: BTreeMap<Option<&str>, &str> = BTreeMap::new();
     let mut running = false;
     for (index, step) in plan.steps.iter().enumerate() {
         if driver.cancelled() || halted {
@@ -387,13 +412,25 @@ pub fn run_target(
             }
             None => {}
         }
+        match (&step.command, outcome.result) {
+            (Command::Power(PowerFault::Cut), StepResult::Pass) => {
+                gone.insert(step.on.as_deref(), "its VM is off");
+            }
+            (Command::Power(PowerFault::Restore), StepResult::Pass) => {
+                gone.remove(&step.on.as_deref());
+            }
+            (Command::Power(PowerFault::Restore), StepResult::Fail) => {
+                gone.insert(step.on.as_deref(), "its VM did not come back");
+            }
+            _ => {}
+        }
         observer.step_finished(index, step, &outcome);
         steps.push(outcome);
     }
 
     if ready && !plan.artifacts.is_empty() && !driver.cancelled() {
         observer.state(TargetState::Collecting, None);
-        for (index, path) in plan.artifacts.iter().enumerate() {
+        for (index, artifact) in plan.artifacts.iter().enumerate() {
             if driver.cancelled() {
                 break;
             }
@@ -401,10 +438,29 @@ pub fn run_target(
                 error.get_or_insert_with(|| clock.message());
                 break;
             }
-            if let Err(e) = driver.download(index, path, clock.cap(u32::MAX))
-                && let Some(why) = blame(format!("cannot download artifact {path:?}: {e}"), driver)
-            {
-                error.get_or_insert(why);
+            let from = match &artifact.on {
+                Some(on) => format!(" from helper {on:?}"),
+                None => String::new(),
+            };
+            if let Some(why) = gone.get(&artifact.on.as_deref()) {
+                let what = format!("no artifact {:?}{from}: {why}", artifact.path);
+                match &mut failure {
+                    // That is what the test found; this only follows.
+                    Some(failure) => failure.push_str(&format!("; {what}")),
+                    None => _ = error.get_or_insert(what),
+                }
+                continue;
+            }
+            if let Err(e) = driver.download(index, artifact, clock.cap(u32::MAX)) {
+                let mut what = format!("cannot download artifact {:?}{from}: {e}", artifact.path);
+                if let Some(hint) = &artifact.hint
+                    && e.to_ascii_lowercase().contains("no such file")
+                {
+                    what.push_str(&format!("; {hint}"));
+                }
+                if let Some(why) = blame(what, driver) {
+                    error.get_or_insert(why);
+                }
             }
         }
     }

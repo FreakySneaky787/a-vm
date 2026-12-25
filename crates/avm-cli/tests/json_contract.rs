@@ -258,6 +258,8 @@ struct Fixtures<'a> {
     qemu: Option<&'a Path>,
     guest_tools: Option<&'a Path>,
     novnc: Option<&'a Path>,
+    /// A data directory that is there already; else a new one.
+    data: Option<&'a Path>,
 }
 
 impl Avmd {
@@ -281,11 +283,18 @@ impl Avmd {
         let config = avmd::Config {
             run_dir: RunDir::new(&root).unwrap(),
             idle_timeout: Duration::from_secs(3600),
-            data: DataLayout::new(root.join("data")).unwrap(),
+            data: DataLayout::new(
+                fixtures
+                    .data
+                    .map_or_else(|| root.join("data"), Path::to_path_buf),
+            )
+            .unwrap(),
             runtime: RuntimeSearch {
                 explicit: Some((qemu, RuntimeSource::Environment)),
                 managed_root: None,
-                path_var: None,
+                // Hides the system's QEMU. The Windows template has a TPM on
+                // Linux hosts, and avmd looks for swtpm there.
+                path_var: fixtures.data.and_then(|_| std::env::var_os("PATH")),
             },
             novnc_dir: fixtures.novnc.map(Path::to_path_buf),
             guest_tools_dir: Some(
@@ -482,6 +491,33 @@ fn without_qemu(a: &Avmd) {
     let doctor = a.failing_with_result("doctor", &["doctor"]);
     assert_eq!(doctor["ok"], false, "no QEMU here");
     a.ok("runtime list", &["runtime", "list"]);
+    // What is wrong with a file of actions is said without what it types.
+    let actions = a.path("actions.yaml");
+    std::fs::write(&actions, "- type: hunter2\n- keys: [Enter]\n").unwrap();
+    let e = a.error(&["vm", "input", "nosuch", p(&actions)]).to_string();
+    assert!(!e.contains("hunter2"), "{e}");
+    std::fs::write(&actions, "type: hunter2\n").unwrap();
+    let e = a.error(&["vm", "input", "nosuch", p(&actions)]).to_string();
+    assert!(
+        e.contains("list of actions") && !e.contains("hunter2"),
+        "{e}"
+    );
+    let e = a.error(&["vm", "open", "nosuch", "--env", "hunter2", "--", "x"]);
+    assert!(e.to_string().contains("NAME=VALUE"), "{e}");
+    // Only a picture is overwritten.
+    let e = a
+        .error(&["vm", "screenshot", "nosuch", p(&actions)])
+        .to_string();
+    assert!(e.contains(".png"), "{e}");
+    // Neither a wrong name nor a file that is there costs a picture first.
+    let (there, new) = (a.path("there.png"), a.path("new.png"));
+    std::fs::write(&there, "mine").unwrap();
+    for (file, says) in [(&actions, ".png"), (&there, "--replace"), (&new, "nosuch")] {
+        let mut cut = vec!["picture", "cut", p(file), "--area", "0,0,60,24"];
+        cut.extend(["--vm", "nosuch"]);
+        let e = a.error(&cut).to_string();
+        assert!(e.contains(says), "{e}");
+    }
     // Never a real install here (a download): an id the manifest does not
     // have is refused, and on Linux every install is.
     let e = a.error(&["runtime", "install", "no-such-runtime"]);
@@ -684,6 +720,7 @@ fn commands_with_qemu() {
             qemu: Some(&qemu),
             guest_tools: Some(&tools),
             novnc: novnc.as_deref(),
+            data: None,
         },
     );
     a.ok("settings set", &["settings", "set", "min_free_disk", "0"]);
@@ -698,6 +735,57 @@ fn commands_with_qemu() {
         missing.retain(|k| k.as_str() != "console");
     }
     assert!(missing.is_empty(), "commands not checked: {missing:?}");
+}
+
+/// `avm vm login` and `avm vm open`, which need the desktop of a Windows
+/// guest. The test makes and deletes one VM in the data directory; nothing
+/// else may use it meanwhile.
+#[test]
+#[ignore = "needs AVM_TEST_QEMU_DIR, AVM_TEST_WINDOWS_DATA_DIR with a ready Windows template, and ssh"]
+fn desktop_commands_with_a_windows_guest() {
+    let var = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    let (qemu, data) = (var("AVM_TEST_QEMU_DIR"), var("AVM_TEST_WINDOWS_DATA_DIR"));
+    let template = std::env::var("AVM_TEST_WINDOWS_TEMPLATE").unwrap_or_else(|_| "win11".into());
+    let a = Avmd::start(
+        "w",
+        &Fixtures {
+            qemu: Some(&qemu),
+            data: Some(&data),
+            ..Fixtures::default()
+        },
+    );
+    let remove = || {
+        a.run(&["vm", "stop", "jcw", "--force"]);
+        a.run(&["vm", "delete", "jcw", "--yes"]);
+    };
+    remove();
+    a.ok(
+        "vm create",
+        &["vm", "create", "--name", "jcw", "--template", &template],
+    );
+    a.ok("vm start", &["vm", "start", "jcw"]);
+    let wait = ["vm", "wait-ready", "jcw", "--timeout", "600"];
+    a.ok("vm wait-ready", &wait);
+    a.ok_with_input(
+        "vm set-password",
+        &["vm", "set-password", "jcw"],
+        b"c0ntract\n",
+    );
+    // A person's VM: A-VM does not replace the password on its own, but an
+    // open desktop needs none.
+    let login = ["vm", "login", "jcw"];
+    let opened = a.ok_with_input("vm login", &login, b"c0ntract\r\n");
+    assert_eq!(opened["vm_name"], "jcw");
+    let again = a.ok("vm login", &login);
+    assert_eq!(again["opened"], false);
+    let started = a.ok("vm open", &["vm", "open", "jcw", "--", "notepad.exe"]);
+    assert!(started["pid"].is_u64(), "{started}");
+    assert_eq!(started["asks"], false);
+    assert!(
+        started.get("screen").is_none(),
+        "the picture has its own command"
+    );
+    remove();
 }
 
 fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
@@ -732,6 +820,10 @@ fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
     a.ok("settings set", &["settings", "set", "min_free_disk", "0"]);
     let copy = a.ok("vm clone", &["vm", "clone", "d1", "d2"]);
     assert_eq!(copy["snapshots"], serde_json::json!([]));
+    let file = a.path("d2.vhdx");
+    let out = a.ok("vm export", &["vm", "export", "d2", file.to_str().unwrap()]);
+    assert_eq!(out["format"], "vhdx");
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), out["file_bytes"]);
     a.ok("vm delete", &["vm", "delete", "d2", "--yes"]);
     for name in ["one", &auto] {
         a.ok(
@@ -797,6 +889,33 @@ fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
     assert_eq!(t["state"], "ready");
     a.ok("template list", &["template", "list"]);
     a.ok("template show", &["template", "show", "deb"]);
+    // One made from it, and what that adds to both.
+    let setup = a.path("setup.sh");
+    std::fs::write(&setup, "echo tool > ~/tool\n").unwrap();
+    let layer = a.ok(
+        "template create",
+        &[
+            "template",
+            "create",
+            "--name",
+            "deb-tool",
+            "--from",
+            "deb",
+            "--setup",
+            p(&setup),
+            "--offline",
+        ],
+    );
+    assert_eq!(layer["state"], "ready", "{layer}");
+    assert_eq!(layer["parent"], "deb");
+    assert_eq!(layer["parent_id"], t["id"]);
+    let parent = a.ok("template show", &["template", "show", "deb"]);
+    assert_eq!(parent["children"], serde_json::json!(["deb-tool"]));
+    a.error(&["template", "delete", "deb", "--yes"]);
+    a.ok(
+        "template delete",
+        &["template", "delete", "deb-tool", "--yes"],
+    );
     a.ok(
         "vm create",
         &["vm", "create", "--name", "g1", "--template", "deb"],
@@ -852,6 +971,44 @@ fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
     let got = a.ok("vm cp", &["vm", "cp", "g1:up.txt", p(&down)]);
     assert_eq!(got["kind"], "file");
     assert_eq!(std::fs::read_to_string(&down).unwrap(), "contract\n");
+    // Its screen, and Enter at the login prompt.
+    let picture = a.path("screen.png");
+    let seen = a.ok(
+        "vm screenshot",
+        &["vm", "screenshot", "g1", p(&picture), "--wait", "0"],
+    );
+    let png = std::fs::read(&picture).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!(seen["bytes"], png.len());
+    assert!(
+        seen.get("png_base64").is_none(),
+        "the picture is in the file"
+    );
+    // Beside A-VM's own directory: excerpts do not go into it.
+    let file = a.root.with_extension("excerpt.png");
+    let area = format!("0,0,{},{}", seen["width"], seen["height"]);
+    let mut cut = vec!["picture", "cut", p(&file), "--area", &area, "--vm", "g1"];
+    cut.extend(["--picture", s(&seen["picture_id"])]);
+    let excerpt = a.ok("picture cut", &cut);
+    assert_eq!(excerpt["places"], 1);
+    assert!(std::fs::read(&file).unwrap().starts_with(b"\x89PNG"));
+    std::fs::remove_file(&file).unwrap();
+    let done = a.ok_with_input(
+        "vm input",
+        &["vm", "input", "g1", "-"],
+        b"- keys: [ret]\n- type: \"root\"\n",
+    );
+    assert_eq!(done["actions"], 2);
+    // Desktops open only in Windows guests; what comes back there is checked
+    // by `desktop_commands_with_a_windows_guest`.
+    for (key, args) in [
+        ("vm login", &["vm", "login", "g1"][..]),
+        ("vm open", &["vm", "open", "g1", "--", "xterm"][..]),
+    ] {
+        let e = a.error(args).to_string();
+        assert!(e.contains("Linux"), "{e}");
+        a.checked.borrow_mut().insert(key.into());
+    }
     a.ok("vm pause", &["vm", "pause", "g1"]);
     a.ok("vm resume", &["vm", "resume", "g1"]);
     a.ok("vm logs", &["vm", "logs", "g1", "--lines", "5"]);
@@ -886,6 +1043,13 @@ fn with_qemu(a: &Avmd, qemu: &Path, image: &Path, console: bool) {
         s(&report["text"]).contains("contract: passed"),
         "{report:#}"
     );
+    let report = a.ok(
+        "test report",
+        &["test", "report", s(&run["id"]), "--format", "html"],
+    );
+    assert_eq!(report["format"], "html");
+    let history = a.ok("test history", &["test", "history", s(&run["id"])]);
+    assert_eq!(history["runs"][0]["id"], run["id"]);
     let queued = a.ok("test run", &["test", "run", p(&suite_file), "--detach"]);
     let watched = a.ok("test watch", &["test", "watch", s(&queued["id"])]);
     assert_eq!(watched["state"], "passed");

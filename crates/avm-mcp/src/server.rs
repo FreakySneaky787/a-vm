@@ -255,15 +255,20 @@ fn modern(mut result: Value) -> Value {
     result
 }
 
-/// A successful tool result: the summary, the structured value, and the
-/// value as JSON text for clients that do not read `structuredContent`.
+/// A successful tool result: the summary, the structured value, the value as
+/// JSON text for clients that do not read `structuredContent`, and the
+/// picture, if there is one.
 fn tool_result(output: Output) -> Value {
     let text = serde_json::to_string_pretty(&output.structured).unwrap_or_default();
+    let mut content = vec![
+        json!({ "type": "text", "text": output.summary }),
+        json!({ "type": "text", "text": text }),
+    ];
+    if let Some(png) = output.image {
+        content.push(json!({ "type": "image", "data": png, "mimeType": "image/png" }));
+    }
     json!({
-        "content": [
-            { "type": "text", "text": output.summary },
-            { "type": "text", "text": text },
-        ],
+        "content": content,
         "structuredContent": output.structured,
         "isError": false,
     })
@@ -435,5 +440,32 @@ pub fn serve<A: Avmd>(
         if let Some(response) = response {
             send(&mut output, &response)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_goes_to_the_agent_as_an_image_only() {
+        let result = tool_result(Output {
+            summary: "the screen".into(),
+            structured: json!({ "width": 1280 }),
+            image: Some("iVBORw0KGgo=".into()),
+        });
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(
+            content[2],
+            json!({ "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" })
+        );
+        assert_eq!(result["structuredContent"], json!({ "width": 1280 }));
+        assert!(!content[1]["text"].as_str().unwrap().contains("iVBOR"));
+        let plain = tool_result(Output {
+            summary: "x".into(),
+            structured: json!({}),
+            image: None,
+        });
+        assert_eq!(plain["content"].as_array().unwrap().len(), 2);
     }
 }

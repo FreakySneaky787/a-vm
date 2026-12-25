@@ -284,6 +284,7 @@ fn guest_exec(ctx: &mut Ctx<'_>, args: &Map<String, Value>) -> Result<Output, To
     Ok(Output {
         summary,
         structured,
+        image: None,
     })
 }
 
@@ -397,6 +398,7 @@ fn transfer(
     Ok(Output {
         summary,
         structured: Value::Object(v),
+        image: None,
     })
 }
 

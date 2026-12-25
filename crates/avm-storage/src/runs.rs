@@ -34,6 +34,18 @@ pub struct NewRunTarget {
     /// Persistent mode: the user's VM.
     pub vm_id: Option<String>,
     pub vm_name: Option<String>,
+    pub helpers: Vec<RunHelper>,
+}
+
+/// A further VM of a target (ADR-0041).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHelper {
+    pub name: String,
+    pub template_ref: String,
+    pub template_id: Option<String>,
+    pub template_sha512: Option<String>,
+    pub vm_id: Option<String>,
+    pub vm_name: Option<String>,
 }
 
 /// A step of a target as recorded when it ended.
@@ -91,6 +103,7 @@ pub struct RunTargetRecord {
     pub finished_ms: Option<i64>,
     /// What the target ran on (schema v6), as JSON.
     pub environment_json: Option<String>,
+    pub helpers: Vec<RunHelper>,
 }
 
 const RUN_COLUMNS: &str = "id, suite_name, spec_hash, spec_json, suite_file, project_dir, mode, \
@@ -149,6 +162,7 @@ fn target_from_row(r: &Row<'_>) -> rusqlite::Result<(RunTargetRecord, String)> {
             started_ms: r.get(10)?,
             finished_ms: r.get(11)?,
             environment_json: r.get(12)?,
+            helpers: Vec::new(),
         },
         state,
     ))
@@ -204,6 +218,34 @@ impl Store {
                     e.into()
                 }
             })?;
+            for (h_idx, h) in t.helpers.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO run_helpers (run_id, target_idx, idx, name, template_ref,
+                                              template_id, template_sha512, vm_id, vm_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        idx as u32,
+                        h_idx as u32,
+                        h.name,
+                        h.template_ref,
+                        h.template_id,
+                        h.template_sha512,
+                        h.vm_id,
+                        h.vm_name
+                    ],
+                )
+                .map_err(|e| {
+                    if super::is_constraint(&e) {
+                        StorageError::Conflict(format!(
+                            "helper {:?} is invalid or used twice",
+                            h.name
+                        ))
+                    } else {
+                        e.into()
+                    }
+                })?;
+            }
         }
         tx.commit()?;
         self.run(&id)?
@@ -242,9 +284,28 @@ impl Store {
                     t.idx
                 ))
             })?;
+            t.helpers = self.run_helpers(run_id, t.idx)?;
             Ok(t)
         })
         .collect()
+    }
+
+    fn run_helpers(&self, run_id: &str, target_idx: u32) -> Result<Vec<RunHelper>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, template_ref, template_id, template_sha512, vm_id, vm_name
+             FROM run_helpers WHERE run_id = ?1 AND target_idx = ?2 ORDER BY idx",
+        )?;
+        let rows = stmt.query_map(params![run_id, target_idx], |r| {
+            Ok(RunHelper {
+                name: r.get(0)?,
+                template_ref: r.get(1)?,
+                template_id: r.get(2)?,
+                template_sha512: r.get(3)?,
+                vm_id: r.get(4)?,
+                vm_name: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn run(&self, id: &str) -> Result<Option<RunRecord>> {
@@ -273,6 +334,19 @@ impl Store {
     /// The most recent runs, newest first.
     pub fn list_runs(&self, limit: u32) -> Result<Vec<RunRecord>> {
         self.query_runs("ORDER BY created_ms DESC, rowid DESC LIMIT ?1", &[&limit])
+    }
+
+    /// The ended runs of the suite of the run `id`, newest first: those with
+    /// its name and its file. `upto`: only those that did not start after it.
+    pub fn runs_of_suite(&self, id: &str, upto: bool, limit: u32) -> Result<Vec<RunRecord>> {
+        self.query_runs(
+            "WHERE state NOT IN ('queued', 'running')
+               AND (suite_name, suite_file) IS (SELECT suite_name, suite_file FROM runs WHERE id = ?1)
+               AND (NOT ?2 OR (created_ms, rowid) <=
+                    (SELECT created_ms, rowid FROM runs WHERE id = ?1))
+             ORDER BY created_ms DESC, rowid DESC LIMIT ?3",
+            &[&id, &upto, &limit],
+        )
     }
 
     /// Moves a run on. `running` records the start; a final state records
@@ -345,11 +419,49 @@ impl Store {
         Ok(())
     }
 
+    /// Records the VM of helper number `helper` of a target.
+    pub fn set_helper_vm(
+        &mut self,
+        run_id: &str,
+        idx: u32,
+        helper: u32,
+        vm_id: &str,
+        vm_name: &str,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE run_helpers SET vm_id = ?4, vm_name = ?5
+             WHERE run_id = ?1 AND target_idx = ?2 AND idx = ?3",
+            params![run_id, idx, helper, vm_id, vm_name],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "helper {helper} of target {idx} of run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Records what a target runs on (JSON), when its VM starts.
     pub fn set_target_environment(&mut self, run_id: &str, idx: u32, json: &str) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE run_targets SET environment_json = ?3 WHERE run_id = ?1 AND idx = ?2",
             params![run_id, idx, json],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(format!(
+                "target {idx} of run {run_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adds the digest of the project that a target got to what it ran on.
+    pub fn set_target_project(&mut self, run_id: &str, idx: u32, sha256: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE run_targets SET environment_json =
+                 json_set(coalesce(environment_json, '{}'), '$.project_sha256', ?3)
+             WHERE run_id = ?1 AND idx = ?2",
+            params![run_id, idx, sha256],
         )?;
         if changed == 0 {
             return Err(StorageError::NotFound(format!(

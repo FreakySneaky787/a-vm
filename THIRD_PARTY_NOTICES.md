@@ -24,10 +24,11 @@ A-VM runs these programs or uses these files, but does not ship them:
 
 ## Rust crates
 
-Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions from `Cargo.lock`).
+Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (224 crates; versions from `Cargo.lock`).
 
 | Crate | Version | License | In |
 |---|---|---|---|
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Linux, Windows |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | Linux, Windows |
 | alloc-no-stdlib | 3.0.0 | BSD-3-Clause | Linux, Windows |
 | alloc-stdlib | 0.3.0 | BSD-3-Clause | Linux, Windows |
@@ -61,6 +62,7 @@ Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions f
 | cookie | 0.18.4 | MIT OR Apache-2.0 | Linux, Windows |
 | core_detect | 1.0.0 | MIT/Apache-2.0 | Linux, Windows |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | Linux, Windows |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | Linux, Windows |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 | Linux, Windows |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | Linux, Windows |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | Linux, Windows |
@@ -81,7 +83,9 @@ Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions f
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | Linux |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 | Linux, Windows |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 | Linux, Windows |
+| fdeflate | 0.3.7 | MIT OR Apache-2.0 | Linux, Windows |
 | field-offset | 0.3.7 | MIT OR Apache-2.0 | Linux |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 | Linux, Windows |
 | fnv | 1.0.7 | Apache-2.0 / MIT | Linux, Windows |
 | foldhash | 0.2.0 | Zlib | Linux, Windows |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | Linux, Windows |
@@ -140,6 +144,8 @@ Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions f
 | memchr | 2.8.4 | Unlicense OR MIT | Linux, Windows |
 | memoffset | 0.9.1 | MIT | Linux |
 | mime | 0.3.18 | MIT OR Apache-2.0 | Linux, Windows |
+| miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | Linux, Windows |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | Linux, Windows |
 | muda | 0.22.3 | Apache-2.0 OR MIT | Linux, Windows |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT | Linux, Windows |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | Linux, Windows |
@@ -157,6 +163,7 @@ Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions f
 | phf_shared | 0.14.0 | MIT | Linux, Windows |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | Linux, Windows |
 | plist | 1.10.5 | MIT | Linux, Windows |
+| png | 0.18.1 | MIT OR Apache-2.0 | Linux, Windows |
 | potential_utf | 0.1.6 | Unicode-3.0 | Linux, Windows |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | Linux, Windows |
 | quick-xml | 0.42.0 | MIT | Linux, Windows |
@@ -179,6 +186,7 @@ Compiled into `avm-desktop`, `avmd`, `avm` and `avm-mcp` (216 crates; versions f
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 | Linux, Windows |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | Linux, Windows |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | Linux, Windows |
+| simd-adler32 | 0.3.10 | MIT | Linux, Windows |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | Linux, Windows |
 | siphasher | 1.0.5 | MIT OR Apache-2.0 | Linux, Windows |
 | slab | 0.4.12 | MIT | Linux |

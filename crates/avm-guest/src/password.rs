@@ -49,19 +49,21 @@ pub fn linux_password_input(user: &str, password: &str) -> Vec<u8> {
     format!("{user}:{password}\n").into_bytes()
 }
 
-/// Sets the password of the local account `user` in a Windows guest. Exit
-/// code 0 on success; 1 with the reason on stderr otherwise.
+/// Sets the password of the local account `user` in a Windows guest, for
+/// good: by itself, Windows wants a new one after 42 days. Exit code 0 on
+/// success; 1 with the reason on stderr otherwise.
 pub fn windows_set_password_op(user: &str, password: &str) -> WindowsOp {
     windows_script_op(
-        &[("user", user), ("password", password)],
+        [("user", user), ("password", password)],
         WINDOWS_SET_PASSWORD,
     )
 }
 
 const WINDOWS_SET_PASSWORD: &str = r#"$ErrorActionPreference = 'Stop'
 try {
-  $secret = ConvertTo-SecureString $password -AsPlainText -Force
-  Set-LocalUser -Name $user -Password $secret
+  $secret = New-Object Security.SecureString
+  foreach ($one in $password.ToCharArray()) { $secret.AppendChar($one) }
+  Set-LocalUser -Name $user -Password $secret -PasswordNeverExpires $true
 } catch {
   [Console]::Error.WriteLine("avm-password: $($_.Exception.Message)")
   exit 1
@@ -69,10 +71,21 @@ try {
 exit 0
 "#;
 
+/// A PowerShell script that gives the session's own account a password
+/// nobody knows, before the guest becomes a template (ADR-0038). It is made
+/// up in the guest and leaves it nowhere.
+pub fn windows_forget_password_script() -> &'static str {
+    r#"$bytes = New-Object byte[] 32
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+# Both cases, a digit and a sign, whatever the guest's rules ask for.
+$text = 'Aa1-' + [Convert]::ToBase64String($bytes)
+Set-LocalUser -Name $env:USERNAME -Password (ConvertTo-SecureString $text -AsPlainText -Force)
+"#
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoding::base64_encode;
 
     #[test]
     fn passwords_are_checked() {
@@ -95,17 +108,16 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_password_is_only_base64() {
+    fn the_windows_password_is_in_no_script() {
         let secret = "'; Remove-Item C:\\ -Recurse; '$(calc)";
         let op = windows_set_password_op("avm", secret);
         // The command line is the fixed bootstrap: no value in it.
         assert!(!op.command.args.join(" ").contains("calc"));
-        let line = String::from_utf8(op.header.clone()).unwrap();
-        let script = crate::encoding::base64_decode(line.trim_end()).unwrap();
-        let script = String::from_utf8(script).unwrap();
-        assert!(!script.contains("calc"), "{script}");
-        assert!(script.contains(&base64_encode(secret.as_bytes())));
-        assert!(script.contains("$password = (D '"));
+        let (script, values) = crate::winops::sent(&op);
         assert!(script.ends_with(WINDOWS_SET_PASSWORD));
+        assert_eq!(values["user"], "avm");
+        assert_eq!(values["password"], secret);
+        let (same, _) = crate::winops::sent(&windows_set_password_op("x", "y"));
+        assert_eq!(script, same);
     }
 }

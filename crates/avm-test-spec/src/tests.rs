@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod screen;
+
 const WORDCOUNT: &str = include_str!("../../../examples/wordcount/suite.yaml");
 
 fn minimal() -> &'static str {
@@ -113,7 +115,7 @@ fn unknown_fields_duplicate_keys_and_wrong_types_are_refused_with_a_location() {
 fn every_static_rule_names_its_field() {
     let cases: &[(&str, &str)] = &[
         (
-            "schema: 4\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n",
+            "schema: 5\nname: t\ntargets: [{template: deb}]\nsteps: [{run: [x]}]\n",
             "schema",
         ),
         (
@@ -601,4 +603,413 @@ fn a_boot_step_is_refused_where_it_cannot_work() {
             .collect::<Vec<_>>(),
         ["steps[0].boot"]
     );
+}
+
+/// The issues of a schema 4 suite with a helper `server`.
+fn helper_issues(rest: &str) -> Vec<(String, String)> {
+    let yaml = format!(
+        "schema: 4\nname: t\ntargets: [{{template: deb}}]\n\
+         helpers: [{{name: server, template: win11}}]\n{rest}\n"
+    );
+    issues_of(&yaml)
+        .into_iter()
+        .map(|i| (i.path, i.message))
+        .collect()
+}
+
+#[test]
+fn steps_and_artifacts_run_on_a_helper() {
+    let ok = "setup: [{on: server, run: [x]}]\n\
+              steps: [{run: [y]}, {on: server, script: z, shell: powershell}]\n\
+              artifacts: [{path: a}, {path: b, on: server}]";
+    assert_eq!(helper_issues(ok), []);
+    let suite = parse(&format!(
+        "schema: 4\nname: t\ntargets: [{{template: deb}}]\n\
+         helpers: [{{name: server, template: win11}}]\n{ok}\n"
+    ))
+    .unwrap();
+    assert_eq!(suite.helpers[0].name, "server");
+    assert_eq!(suite.steps[1].on.as_deref(), Some("server"));
+    assert_eq!(suite.artifacts[1].on.as_deref(), Some("server"));
+    // The shell is checked against the helper's guest, not the target's.
+    assert_eq!(check_targets(&suite, family_of), []);
+    assert_eq!(parse(&to_yaml(&suite)).unwrap(), suite);
+}
+
+#[test]
+fn a_helper_s_shell_has_nothing_to_do_with_when() {
+    // `when` asks for the target, the shell runs on the helper.
+    let ok = "steps: [{on: server, when: linux, shell: powershell, script: x}]";
+    assert_eq!(helper_issues(ok), []);
+    let bad = "steps: [{when: linux, shell: powershell, script: x}]";
+    assert_eq!(helper_issues(bad)[0].0, "steps[0].shell");
+}
+
+#[test]
+fn a_step_names_a_helper_the_suite_has() {
+    for (rest, path, says) in [
+        ("steps: [{on: db, run: [x]}]", "steps[0].on", "\"server\""),
+        (
+            "setup: [{on: target, run: [x]}]\nsteps: [{run: [x]}]",
+            "setup[0].on",
+            "leave `on` out",
+        ),
+        (
+            "steps: [{run: [x]}]\nartifacts: [{path: a, on: db}]",
+            "artifacts[0].on",
+            "\"server\"",
+        ),
+        (
+            "steps: [{on: server, boot: disk}]",
+            "steps[0].on",
+            "ISO template",
+        ),
+    ] {
+        let issues = helper_issues(rest);
+        assert_eq!(issues.len(), 1, "{rest}: {issues:?}");
+        assert_eq!(issues[0].0, path, "{rest}");
+        assert!(issues[0].1.contains(says), "{rest}: {}", issues[0].1);
+    }
+    let none = issues_of(
+        "schema: 4\nname: t\ntargets: [{template: deb}]\nsteps: [{on: server, run: [x]}]\n",
+    );
+    assert_eq!(paths(&none), ["steps[0].on"]);
+    assert!(none[0].message.contains("no `helpers`"), "{}", none[0]);
+}
+
+#[test]
+fn helper_names_are_host_names() {
+    let of = |helpers: &str| {
+        issues_of(&format!(
+            "schema: 4\nname: t\ntargets: [{{template: deb}}]\nhelpers: {helpers}\n\
+             steps: [{{run: [x]}}]\n"
+        ))
+        .into_iter()
+        .map(|i| i.path)
+        .collect::<Vec<_>>()
+    };
+    let ok = "[{name: a, template: deb}, {name: db-2, template: deb}]";
+    assert_eq!(of(ok), Vec::<String>::new());
+    for bad in [
+        "''",
+        "Server",
+        "a b",
+        "-a",
+        "a-",
+        "2a",
+        "a_b",
+        "target",
+        "localhost",
+        "ü",
+    ] {
+        assert_eq!(
+            of(&format!("[{{name: {bad}, template: deb}}]")),
+            ["helpers[0].name"],
+            "{bad}"
+        );
+    }
+    let long = "a".repeat(33);
+    assert_eq!(
+        of(&format!("[{{name: {long}, template: deb}}]")),
+        ["helpers[0].name"]
+    );
+    assert_eq!(
+        of("[{name: a, template: deb}, {name: a, template: win11}]"),
+        ["helpers[1].name"]
+    );
+    assert_eq!(of("[{name: a, template: ' '}]"), ["helpers[0].template"]);
+    let four = "[{name: a, template: d}, {name: b, template: d}, {name: c, template: d}, \
+                {name: d, template: d}]";
+    assert_eq!(of(four), ["helpers"]);
+}
+
+#[test]
+fn helpers_need_schema_4() {
+    let issues = issues_of(
+        "schema: 3\nname: t\ntargets: [{template: deb}]\n\
+         helpers: [{name: server, template: deb}]\nsteps: [{on: server, run: [x]}]\n",
+    );
+    assert_eq!(paths(&issues), ["helpers"]);
+    assert!(issues[0].message.contains("schema: 4"), "{}", issues[0]);
+}
+
+#[test]
+fn a_helper_s_template_and_shell_are_checked() {
+    let of = |helper: &str, step: &str| {
+        let suite = parse(&format!(
+            "schema: 4\nname: t\ntargets: [{{template: deb}}, {{template: win11}}]\n\
+             helpers: [{{name: server, template: {helper}}}]\nsteps: [{step}]\n"
+        ))
+        .unwrap();
+        check_targets(&suite, family_of)
+    };
+    assert_eq!(
+        paths(&of("building", "{run: [x]}")),
+        ["helpers[0].template"]
+    );
+    let wrong = of("deb", "{on: server, script: x, shell: powershell}");
+    assert_eq!(paths(&wrong), ["steps[0].shell"]);
+    assert!(
+        wrong[0].message.contains("helper \"server\""),
+        "{}",
+        wrong[0]
+    );
+    // `when` still asks for the target: the step runs next to one of them.
+    let limited = of("deb", "{on: server, script: x, shell: sh, when: windows}");
+    assert_eq!(paths(&limited), ["targets[0]"]);
+}
+
+#[test]
+fn faults_are_read_and_written() {
+    let suite = parse(
+        "schema: 4\nname: f\ntargets: [{template: deb}]\nhelpers: [{name: db, template: deb}]\n\
+         steps:\n  - {network: cut, on: db}\n  - network: {delay_ms: 200, loss_percent: 5}\n  \
+         - network: {loss_percent: 1}\n  - {network: restore, on: db}\n  - {power: cut}\n  \
+         - {power: restore}\n",
+    )
+    .unwrap();
+    assert_eq!(check(&suite), []);
+    let network: Vec<_> = suite.steps.iter().filter_map(|s| s.network).collect();
+    assert_eq!(
+        network,
+        [
+            NetworkFault::Cut,
+            NetworkFault::Slow {
+                delay_ms: 200,
+                loss_percent: 5
+            },
+            NetworkFault::Slow {
+                delay_ms: 0,
+                loss_percent: 1
+            },
+            NetworkFault::Restore,
+        ]
+    );
+    assert_eq!(suite.steps[4].power, Some(PowerFault::Cut));
+    assert_eq!(parse(&to_yaml(&suite)).unwrap(), suite);
+    // What is meant instead is part of the refusal.
+    for (bad, why) in [
+        ("network: off", "cut, restore or"),
+        ("network: {speed: 3}", "delay_ms"),
+        ("power: off", "cut"),
+    ] {
+        let text =
+            format!("schema: 4\nname: f\ntargets: [{{template: deb}}]\nsteps: [{{{bad}}}]\n");
+        let e = parse(&text).unwrap_err();
+        assert!(format!("{e:?}").contains(why), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn faults_stand_where_they_can_work() {
+    let issues = helper_issues;
+    let step = |s: &str| format!("steps: [{{{s}}}]\n");
+    let first = |rest: &str| {
+        let all = issues(rest);
+        assert_eq!(all.len(), 1, "{rest}: {all:?}");
+        all[0].clone()
+    };
+    let alone = "schema: 4\nname: t\ntargets: [{template: deb}]\nsteps: [{network: cut}]\n";
+    let alone = check(&parse(alone).unwrap());
+    let (path, why) = (&alone[0].path, &alone[0].message);
+    assert_eq!(path, "steps[0].network");
+    assert!(why.contains("helpers"), "{why}");
+    for (s, at) in [
+        ("network: {delay_ms: 60000}", "steps[0].network"),
+        ("network: {loss_percent: 100}", "steps[0].network"),
+        ("network: {delay_ms: 0}", "steps[0].network"),
+        ("network: cut, cwd: x", "steps[0].cwd"),
+        ("power: cut, shell: sh", "steps[0].shell"),
+        ("power: cut, run: [ls]", "steps[0]"),
+        ("power: restore", "steps[0].power"),
+    ] {
+        assert_eq!(first(&step(s)).0, at, "{s}");
+    }
+
+    // Nothing runs on a VM that is off.
+    let story = |steps: &str| format!("steps: [{steps}]\n");
+    let off = first(&story(
+        "{power: cut, on: server}, {run: [ls]}, {run: [ls], on: server}",
+    ));
+    assert_eq!(off.0, "steps[2]");
+    assert!(
+        off.1.contains("is off") && off.1.contains("restore"),
+        "{}",
+        off.1
+    );
+    assert_eq!(
+        first(&story("{power: cut}, {power: cut}")).0,
+        "steps[1].power"
+    );
+    assert_eq!(
+        first(&format!(
+            "{}artifacts: [{{path: x}}, {{path: y, on: server}}]\n",
+            story("{power: cut, on: server}")
+        ))
+        .0,
+        "artifacts[1]"
+    );
+    // Setup steps count, and a repaired VM is as good as new.
+    assert_eq!(
+        issues(
+            "setup: [{power: cut}]\nsteps: [{power: restore}, {run: [ls]}, {power: cut}, \
+             {power: restore}]\nartifacts: [{path: x}]\n"
+        ),
+        []
+    );
+    // Only on some targets: nobody knows here.
+    assert_eq!(
+        issues("steps: [{power: cut, when: linux}, {run: [ls]}]\n"),
+        []
+    );
+}
+
+#[test]
+fn faults_need_schema_4() {
+    for (step, field) in [("network: cut", "network"), ("power: cut", "power")] {
+        let text =
+            format!("schema: 3\nname: f\ntargets: [{{template: deb}}]\nsteps: [{{{step}}}]\n");
+        let all = check(&parse(&text).unwrap());
+        assert!(
+            all.iter()
+                .any(|i| i.path == format!("steps[0].{field}") && i.message.contains("schema: 4")),
+            "{all:?}"
+        );
+    }
+}
+
+#[test]
+fn the_examples_are_valid() {
+    for text in [
+        WORDCOUNT,
+        include_str!("../../../examples/client-server/suite.yaml"),
+        include_str!("../../../examples/window-app/suite.yaml"),
+        include_str!("../../../examples/simple-os/suite.yaml"),
+        include_str!("../../../examples/simple-os/install.yaml"),
+    ] {
+        let suite = parse(text).unwrap();
+        assert_eq!(check(&suite), []);
+        assert_eq!(notes(&suite), []);
+    }
+}
+
+#[test]
+fn an_artifact_path_that_misses_the_project_gets_a_note() {
+    let suite = |project: &str, path: &str| {
+        let text = format!(
+            "schema: 1\nname: s\n{project}targets: [{{template: deb}}]\n\
+             steps: [{{run: [x]}}]\nartifacts: [{{path: '{path}'}}]\n"
+        );
+        parse(&text).unwrap()
+    };
+    let project = "project: {path: .}\n";
+    let todo = "project: {path: ., dest: ./todo/}\n";
+    for (project, path, meant) in [
+        (project, "todo.txt", "project/todo.txt"),
+        (project, "./out/", "project/out/"),
+        (project, r"out\a.txt", r"project/out\a.txt"),
+        (todo, "project/out", "todo/project/out"),
+        (
+            "project: {path: ., dest: /srv/app}\n",
+            "out",
+            "/srv/app/out",
+        ),
+    ] {
+        let suite = suite(project, path);
+        let notes = notes(&suite);
+        assert_eq!(notes.len(), 1, "{path}");
+        assert_eq!(notes[0].path, "artifacts[0].path");
+        assert!(
+            notes[0].message.contains(&format!("{meant:?}")),
+            "{notes:?}"
+        );
+        assert_eq!(
+            artifact_hint(&suite, path).as_ref(),
+            Some(&notes[0].message)
+        );
+        // It can be meant like that: the suite runs.
+        assert_eq!(check(&suite), []);
+    }
+    for (project, path) in [
+        ("", "todo.txt"),
+        (project, "project/out"),
+        (project, "./project"),
+        (todo, r"todo\out"),
+        // The folder that the project lies in.
+        ("project: {path: ., dest: src/app}\n", "src"),
+        (project, "/var/log/syslog"),
+        (project, "C:/logs"),
+        (project, r"\logs"),
+        (project, "../avm/x"),
+        // Windows does not care.
+        (project, r"Project\out"),
+        // The steps work in the home folder.
+        ("project: {path: ., dest: .}\n", "out"),
+    ] {
+        let suite = suite(project, path);
+        assert_eq!(notes(&suite), [], "{path}");
+    }
+    // A step wrote it into a folder that starts in the home folder, too.
+    let mut elsewhere = suite(project, "work/out.txt");
+    assert_eq!(notes(&elsewhere).len(), 1);
+    elsewhere.steps[0].cwd = Some("work".into());
+    assert_eq!(notes(&elsewhere), []);
+    elsewhere.steps[0].cwd = Some("/work".into());
+    assert_eq!(notes(&elsewhere).len(), 1);
+}
+
+#[test]
+fn a_tilde_is_no_home_folder() {
+    let text = "schema: 1\nname: s\nproject: {path: ., dest: ~/app}\ntargets: [{template: deb}]\n\
+                setup: [{run: [x], cwd: '~'}]\nsteps: [{run: [x], cwd: '~\\sub'}, {run: [x], cwd: a~}]\n\
+                artifacts: [{path: ~/app/out.txt}, {path: app/~x}]\n";
+    let found = notes(&parse(text).unwrap());
+    let paths: Vec<_> = found.iter().map(|n| n.path.as_str()).collect();
+    let all = [
+        "project.dest",
+        "setup[0].cwd",
+        "steps[0].cwd",
+        "artifacts[0].path",
+    ];
+    assert_eq!(paths, all, "{found:?}");
+    for (note, meant) in found.iter().zip(["app", ".", "sub", "app/out.txt"]) {
+        assert!(note.message.contains("`~`"), "{note:?}");
+        assert!(note.message.contains(&format!("{meant:?}")), "{note:?}");
+    }
+}
+
+#[test]
+fn vms_have_the_size_the_suite_says() {
+    let text = "schema: 4\nname: s\n\
+                targets: [{template: deb, memory_mib: 4096}, {template: win11, vcpus: 2}]\n\
+                helpers: [{name: db, template: deb, vcpus: 1, memory_mib: 512}]\n\
+                steps: [{run: [x]}]\n";
+    let suite = parse(text).unwrap();
+    assert_eq!(check(&suite), []);
+    assert_eq!(parse(&to_yaml(&suite)).unwrap(), suite);
+    let size = |vcpus, memory_mib| VmSize { vcpus, memory_mib };
+    assert_eq!(suite.size("deb", None), size(None, Some(4096)));
+    assert_eq!(suite.size("win11", None), size(Some(2), None));
+    assert_eq!(suite.size("win11", Some("db")), size(Some(1), Some(512)));
+    // Nobody meant these.
+    let bad = text
+        .replace("4096", "63")
+        .replace("vcpus: 2", "vcpus: 0")
+        .replace("vcpus: 1", "vcpus: 256");
+    let paths: Vec<_> = check(&parse(&bad).unwrap())
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "targets[0].memory_mib",
+            "targets[1].vcpus",
+            "helpers[0].vcpus"
+        ]
+    );
+    let old = "schema: 3\nname: s\ntargets: [{template: deb, vcpus: 2}]\nsteps: [{run: [x]}]\n";
+    let issues = check(&parse(old).unwrap());
+    assert_eq!(issues[0].path, "targets[0].vcpus");
+    assert!(issues[0].message.contains("schema: 4"), "{issues:?}");
 }

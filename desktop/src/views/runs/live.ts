@@ -31,7 +31,7 @@ export function applyEvent(run: RunView, e: RunEvent): RunView {
     if (e.event === "step_started") {
       return known
         ? t
-        : { ...t, steps: [...t.steps, { idx: e.step, phase: e.phase, name: e.name, result: "" }] };
+        : { ...t, steps: [...t.steps, { idx: e.step, phase: e.phase, name: e.name, result: "", on: e.on }] };
     }
     const finished = {
       result: e.result,

@@ -214,11 +214,15 @@ fn suggestions_check_clean() {
         suite.targets.push(Target {
             template: "deb".into(),
             name: None,
+            vcpus: None,
+            memory_mib: None,
         });
         if both {
             suite.targets.push(Target {
                 template: "win11".into(),
                 name: None,
+                vcpus: None,
+                memory_mib: None,
             });
         }
         assert_eq!(check(&suite), [], "{files:?}");
